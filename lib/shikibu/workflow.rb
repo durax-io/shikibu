@@ -1,0 +1,273 @@
+# frozen_string_literal: true
+
+require 'digest'
+
+module Shikibu
+  # Base class for workflow definitions
+  # Subclass this to create durable workflows
+  #
+  # @example
+  #   class OrderWorkflow < Shikibu::Workflow
+  #     workflow_name 'order_processing'
+  #     event_handler true
+  #
+  #     def execute(order_id:, amount:)
+  #       result = activity :process_payment do
+  #         PaymentService.charge(order_id, amount)
+  #       end
+  #
+  #       on_failure { PaymentService.refund(order_id) }
+  #
+  #       { status: 'completed', payment: result }
+  #     end
+  #   end
+  #
+  class Workflow
+    class << self
+      # Set the workflow name
+      # @param name [String, nil] The workflow name (defaults to class name)
+      def workflow_name(name = nil)
+        if name
+          @workflow_name = name.to_s
+        else
+          @workflow_name || name.to_s.gsub(/([a-z])([A-Z])/, '\1_\2').downcase
+        end
+      end
+
+      # Set whether this workflow handles events
+      # @param value [Boolean]
+      def event_handler(value = nil)
+        if value.nil?
+          @event_handler || false
+        else
+          @event_handler = value
+        end
+      end
+
+      # Set the lock timeout for this workflow
+      # @param seconds [Integer]
+      def lock_timeout(seconds = nil)
+        if seconds
+          @lock_timeout = seconds
+        else
+          @lock_timeout || 300
+        end
+      end
+
+      # Get the source hash for this workflow
+      def source_hash
+        @source_hash ||= begin
+          source = source_code
+          Digest::SHA256.hexdigest(source)[0, 16]
+        end
+      end
+
+      # Get the source code of this workflow
+      def source_code
+        # Try to get source from file
+        file, = instance_method(:execute).source_location
+        return '' unless file && File.exist?(file)
+
+        File.read(file)
+      rescue StandardError
+        ''
+      end
+
+      # Register this workflow with Shikibu
+      def register!
+        Shikibu.register_workflow(self)
+      end
+
+      # Create and start a new workflow instance
+      # @param app [App] The Shikibu app
+      # @param input [Hash] Input parameters
+      # @param instance_id [String, nil] Optional custom instance ID
+      # @return [String] The instance ID
+      def start(app, instance_id: nil, **input)
+        app.start_workflow(self, instance_id: instance_id, **input)
+      end
+    end
+
+    attr_reader :ctx
+
+    def initialize(context)
+      @ctx = context
+      @pending_compensations = []
+    end
+
+    # Override this method to implement workflow logic
+    # @param input [Hash] Input parameters (keyword arguments)
+    # @return [Object] Workflow result
+    def execute(**input)
+      raise NotImplementedError, 'Subclasses must implement #execute'
+    end
+
+    # Execute an activity with automatic retry and history tracking
+    # @param name [Symbol, String] Activity name
+    # @param retry_policy [RetryPolicy] Retry policy
+    # @param block [Proc] Activity logic
+    # @return [Object] Activity result
+    def activity(name, retry_policy: nil, &block)
+      activity_id = ctx.generate_activity_id(name.to_s)
+      ctx.current_activity_id = activity_id
+
+      # Check for cached result during replay
+      if ctx.replaying? && ctx.has_cached_result?(activity_id)
+        cached = ctx.get_cached_result(activity_id)
+        handle_cached_result(activity_id, cached)
+        return cached[:result] if cached[:event_type] == EventType::ACTIVITY_COMPLETED
+
+        # Re-raise cached error
+        raise reconstruct_error(cached)
+      end
+
+      # Execute the activity
+      execute_activity(activity_id, name.to_s, retry_policy || RetryPolicy.default, &block)
+    ensure
+      ctx.current_activity_id = nil
+    end
+
+    # Register a compensation action to run on failure
+    # @param block [Proc] Compensation logic
+    def on_failure(&block)
+      @pending_compensations << {
+        activity_id: ctx.current_activity_id,
+        block: block
+      }
+
+      # Store in context for persistence
+      ctx.register_compensation(
+        "compensation:#{ctx.current_activity_id}",
+        { activity_id: ctx.current_activity_id }
+      )
+    end
+
+    # Convenience methods delegated to context
+
+    def sleep(seconds, timer_id: nil)
+      ctx.sleep(seconds, timer_id: timer_id)
+    end
+
+    def sleep_until(until_time, timer_id: nil)
+      ctx.sleep_until(until_time, timer_id: timer_id)
+    end
+
+    def subscribe(channel, mode: ChannelMode::BROADCAST)
+      ctx.subscribe(channel, mode: mode)
+    end
+
+    def unsubscribe(channel)
+      ctx.unsubscribe(channel)
+    end
+
+    def receive(channel, timeout: nil, mode: ChannelMode::BROADCAST)
+      ctx.receive(channel, timeout: timeout, mode: mode)
+    end
+
+    def publish(channel, data, metadata: nil)
+      ctx.publish(channel, data, metadata: metadata)
+    end
+
+    def send_to(target_instance_id, channel, data)
+      ctx.send_to(target_instance_id, channel, data)
+    end
+
+    def recur(**new_input)
+      ctx.recur(**new_input)
+    end
+
+    def wait_event(event_type, timeout: nil)
+      receive(event_type, timeout: timeout, mode: ChannelMode::BROADCAST)
+    end
+
+    def instance_id
+      ctx.instance_id
+    end
+
+    private
+
+    def execute_activity(activity_id, name, retry_policy, &block)
+      attempt = 0
+      started_at = Time.now
+      last_error = nil
+
+      loop do
+        attempt += 1
+
+        begin
+          # Call hooks
+          ctx.hooks&.on_activity_start&.(ctx.instance_id, activity_id, name, attempt)
+
+          result = block.call
+
+          # Record successful result
+          ctx.storage.append_history(
+            instance_id: ctx.instance_id,
+            activity_id: activity_id,
+            event_type: EventType::ACTIVITY_COMPLETED,
+            event_data: { result: result }
+          )
+
+          # Cache for replay
+          ctx.cache_result(activity_id, {
+            event_type: EventType::ACTIVITY_COMPLETED,
+            result: result
+          })
+
+          # Call hooks
+          ctx.hooks&.on_activity_complete&.(ctx.instance_id, activity_id, name, result, false)
+
+          return result
+        rescue StandardError => e
+          last_error = e
+
+          # Check if retryable
+          unless retry_policy.retryable?(e) && retry_policy.should_retry?(attempt, started_at)
+            # Record failure
+            ctx.storage.append_history(
+              instance_id: ctx.instance_id,
+              activity_id: activity_id,
+              event_type: EventType::ACTIVITY_FAILED,
+              event_data: {
+                error_type: e.class.name,
+                error_message: e.message,
+                attempts: attempt
+              }
+            )
+
+            # Cache for replay
+            ctx.cache_result(activity_id, {
+              event_type: EventType::ACTIVITY_FAILED,
+              error_type: e.class.name,
+              error_message: e.message
+            })
+
+            # Call hooks
+            ctx.hooks&.on_activity_failed&.(ctx.instance_id, activity_id, name, e, attempt)
+
+            raise
+          end
+
+          # Wait before retry
+          delay = retry_policy.delay_for(attempt)
+          Kernel.sleep(delay)
+        end
+      end
+    end
+
+    def handle_cached_result(activity_id, cached)
+      name = activity_id.split(':').first
+      ctx.hooks&.on_activity_complete&.(ctx.instance_id, activity_id, name, cached[:result], true)
+    end
+
+    def reconstruct_error(cached)
+      error_class = begin
+        Object.const_get(cached[:error_type])
+      rescue StandardError
+        StandardError
+      end
+
+      error_class.new(cached[:error_message])
+    end
+  end
+end

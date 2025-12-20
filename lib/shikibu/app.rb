@@ -1,0 +1,181 @@
+# frozen_string_literal: true
+
+require 'securerandom'
+
+module Shikibu
+  # Main application class for Shikibu
+  # Manages configuration, lifecycle, and workflow execution
+  #
+  # @example
+  #   app = Shikibu::App.new(
+  #     database_url: 'sqlite://shikibu.db',
+  #     service_name: 'my-service',
+  #     auto_migrate: true
+  #   )
+  #
+  #   app.register OrderWorkflow
+  #   app.start
+  #
+  #   instance_id = app.start_workflow(OrderWorkflow, order_id: '123', amount: 99.99)
+  #   result = app.get_result(instance_id)
+  #
+  #   app.shutdown
+  #
+  class App
+    attr_reader :storage, :worker_id, :service_name, :hooks
+
+    # Create a new Shikibu application
+    # @param database_url [String] Database connection URL
+    # @param service_name [String] Service name for worker identification
+    # @param auto_migrate [Boolean] Whether to auto-apply migrations
+    # @param hooks [Object] Optional hooks for observability
+    def initialize(database_url:, service_name: 'shikibu', auto_migrate: false, hooks: nil)
+      @database_url = database_url
+      @service_name = service_name
+      @auto_migrate = auto_migrate
+      @hooks = hooks
+      @worker_id = Locking.generate_worker_id(service_name)
+      @registered_workflows = {}
+      @running = false
+      @worker = nil
+
+      # Initialize storage
+      @storage = Storage::SequelStorage.new(database_url, auto_migrate: auto_migrate)
+
+      # Initialize replay engine
+      @replay_engine = ReplayEngine.new(
+        storage: @storage,
+        worker_id: @worker_id,
+        hooks: @hooks
+      )
+    end
+
+    # Register a workflow class
+    # @param workflow_class [Class] Workflow class to register
+    def register(workflow_class)
+      name = workflow_class.workflow_name
+      @registered_workflows[name] = workflow_class
+      Shikibu.register_workflow(workflow_class)
+    end
+
+    # Start the background worker
+    def start
+      return if @running
+
+      @running = true
+      # Worker will be implemented in Phase 2
+      # @worker = Worker.new(self)
+      # @worker.start
+    end
+
+    # Gracefully shutdown the application
+    def shutdown
+      return unless @running
+
+      @running = false
+      @worker&.stop
+      @storage.close
+    end
+
+    # Check if app is running
+    def running?
+      @running
+    end
+
+    # Start a new workflow
+    # @param workflow_class [Class] Workflow class
+    # @param instance_id [String, nil] Optional custom instance ID
+    # @param input [Hash] Input parameters
+    # @return [String] Instance ID
+    def start_workflow(workflow_class, instance_id: nil, **input)
+      instance_id ||= SecureRandom.uuid
+
+      @replay_engine.start_workflow(workflow_class, instance_id: instance_id, **input)
+
+      instance_id
+    rescue WaitForTimerSignal, WaitForChannelSignal
+      # Workflow suspended, return instance_id
+      instance_id
+    end
+
+    # Resume a workflow
+    # @param instance_id [String] Instance ID
+    def resume_workflow(instance_id)
+      @replay_engine.resume_workflow(instance_id)
+    rescue WaitForTimerSignal, WaitForChannelSignal
+      # Workflow still suspended
+      nil
+    end
+
+    # Get workflow result
+    # @param instance_id [String] Instance ID
+    # @return [Hash] Status and output
+    def get_result(instance_id)
+      instance = @storage.get_instance(instance_id)
+      raise WorkflowNotFoundError, instance_id unless instance
+
+      {
+        status: instance[:status],
+        output: instance[:output_data],
+        error: instance[:status] == Status::FAILED ? 'Workflow failed' : nil
+      }
+    end
+
+    # Get workflow status
+    # @param instance_id [String] Instance ID
+    # @return [String] Status
+    def get_status(instance_id)
+      instance = @storage.get_instance(instance_id)
+      raise WorkflowNotFoundError, instance_id unless instance
+
+      instance[:status]
+    end
+
+    # Cancel a workflow
+    # @param instance_id [String] Instance ID
+    # @param reason [String, nil] Cancellation reason
+    def cancel_workflow(instance_id, reason: nil)
+      instance = @storage.get_instance(instance_id)
+      raise WorkflowNotFoundError, instance_id unless instance
+
+      # Only cancel if not already terminal
+      terminal_statuses = [Status::COMPLETED, Status::FAILED, Status::CANCELLED]
+      return false if terminal_statuses.include?(instance[:status])
+
+      @storage.update_instance_status(instance_id, Status::CANCELLED)
+      true
+    end
+
+    # List workflow instances
+    # @param limit [Integer] Maximum number of results
+    # @param offset [Integer] Offset for pagination
+    # @param status [String, nil] Filter by status
+    # @param workflow_name [String, nil] Filter by workflow name
+    # @return [Array<Hash>] List of instances
+    def list_workflows(limit: 100, offset: 0, status: nil, workflow_name: nil)
+      @storage.list_instances(
+        limit: limit,
+        offset: offset,
+        status_filter: status,
+        workflow_name: workflow_name
+      )
+    end
+
+    # Send an event to waiting workflows
+    # @param event_type [String] Event type (channel name)
+    # @param data [Object] Event data
+    # @param metadata [Hash, nil] Optional metadata
+    def send_event(event_type, data, metadata: nil)
+      @storage.publish_message(
+        channel: event_type,
+        data: data,
+        metadata: metadata
+      )
+    end
+
+    # Get registered workflows
+    def registered_workflows
+      @registered_workflows.dup
+    end
+  end
+end
