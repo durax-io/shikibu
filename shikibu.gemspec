@@ -1,0 +1,39 @@
+# frozen_string_literal: true
+
+require_relative 'lib/shikibu/version'
+
+Gem::Specification.new do |spec|
+  spec.name = 'shikibu'
+  spec.version = Shikibu::VERSION
+  spec.authors = ['i2y']
+  spec.email = ['i2y@example.com']
+
+  spec.summary = 'CloudEvents-native Durable Execution framework for Ruby'
+  spec.description = 'Shikibu is a Ruby port of Edda, providing deterministic replay, ' \
+                     'saga pattern, and channel-based messaging for durable workflows.'
+  spec.homepage = 'https://github.com/i2y/shikibu'
+  spec.license = 'MIT'
+  spec.required_ruby_version = '>= 3.3.0'
+
+  spec.metadata['homepage_uri'] = spec.homepage
+  spec.metadata['source_code_uri'] = spec.homepage
+  spec.metadata['changelog_uri'] = "#{spec.homepage}/blob/main/CHANGELOG.md"
+
+  spec.files = Dir.chdir(__dir__) do
+    Dir['{lib,schema}/**/*', 'LICENSE', 'README.md', 'CHANGELOG.md']
+  end
+  spec.require_paths = ['lib']
+
+  # Runtime dependencies
+  spec.add_dependency 'sequel', '~> 5.0'
+  spec.add_dependency 'sqlite3', '~> 2.0'
+  spec.add_dependency 'connection_pool', '~> 2.4'
+  spec.add_dependency 'concurrent-ruby', '~> 1.3'
+  spec.add_dependency 'rack', '~> 3.1'
+
+  # Development dependencies
+  spec.add_development_dependency 'pg', '~> 1.5'
+  spec.add_development_dependency 'rspec', '~> 3.13'
+  spec.add_development_dependency 'rubocop', '~> 1.68'
+  spec.add_development_dependency 'rake', '~> 13.0'
+end
