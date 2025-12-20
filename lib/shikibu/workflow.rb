@@ -86,13 +86,33 @@ module Shikibu
       def start(app, instance_id: nil, **input)
         app.start_workflow(self, instance_id: instance_id, **input)
       end
+
+      # Run workflow using global Shikibu.app
+      # @example
+      #   OrderSaga.run(order_id: '123')
+      def run(**input)
+        Shikibu.run(self, **input)
+      end
     end
 
-    attr_reader :ctx
+    attr_reader :ctx, :input
 
-    def initialize(context)
-      @ctx = context
+    # Initialize with context (internal) or input (for Shikibu.run with instance)
+    def initialize(context_or_input = nil, **input)
+      if context_or_input.is_a?(WorkflowContext)
+        @ctx = context_or_input
+        @input = {}
+      else
+        # Called as OrderSaga.new(order_id: '123')
+        @ctx = nil
+        @input = context_or_input.is_a?(Hash) ? context_or_input : input
+      end
       @pending_compensations = []
+    end
+
+    # Set context (called by ReplayEngine)
+    def context=(context)
+      @ctx = context
     end
 
     # Override this method to implement workflow logic

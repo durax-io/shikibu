@@ -63,9 +63,8 @@ module Shikibu
       return if @running
 
       @running = true
-      # Worker will be implemented in Phase 2
-      # @worker = Worker.new(self)
-      # @worker.start
+      @worker = Worker.new(self)
+      @worker.start
     end
 
     # Gracefully shutdown the application
@@ -76,6 +75,9 @@ module Shikibu
       @worker&.stop
       @storage.close
     end
+
+    # Access the worker
+    attr_reader :worker
 
     # Check if app is running
     def running?

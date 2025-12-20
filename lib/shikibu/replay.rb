@@ -86,7 +86,9 @@ module Shikibu
         hooks&.on_workflow_start&.(instance_id, workflow_class.workflow_name, input)
 
         # Create and execute workflow
-        workflow = workflow_class.new(ctx)
+        workflow = workflow_class.allocate
+        workflow.instance_variable_set(:@pending_compensations, [])
+        workflow.context = ctx
 
         # Symbolize input keys
         symbolized_input = symbolize_keys(input)
