@@ -99,7 +99,7 @@ module Shikibu
         @connection.setnonblocking(true)
 
         # Subscribe to all registered channels
-        @callbacks.keys.each { |channel| listen_to_channel(channel) }
+        @callbacks.each_key { |channel| listen_to_channel(channel) }
 
         @reconnect_count = 0
         log_info('Connected to PostgreSQL')

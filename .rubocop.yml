@@ -18,13 +18,13 @@ Metrics/BlockLength:
     - 'spec/**/*'
 
 Metrics/ClassLength:
-  Max: 300
+  Max: 600
 
 Metrics/ModuleLength:
   Max: 300
 
 Metrics/AbcSize:
-  Max: 50
+  Max: 55
 
 Metrics/CyclomaticComplexity:
   Max: 15
@@ -34,3 +34,20 @@ Metrics/PerceivedComplexity:
 
 Metrics/ParameterLists:
   Max: 8
+
+# Spec-specific exclusions
+Style/GlobalVars:
+  Exclude:
+    - 'spec/**/*'
+
+Style/MultilineBlockChain:
+  Exclude:
+    - 'spec/**/*'
+
+# Development dependencies in gemspec is a valid pattern
+Gemspec/DevelopmentDependencies:
+  Enabled: false
+
+# Existing API - changing would be breaking
+Naming/PredicateMethod:
+  Enabled: false

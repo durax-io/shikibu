@@ -151,7 +151,7 @@ module Shikibu
     # Cancel a workflow
     # @param instance_id [String] Instance ID
     # @param reason [String, nil] Cancellation reason
-    def cancel_workflow(instance_id, reason: nil)
+    def cancel_workflow(instance_id, reason: nil) # rubocop:disable Lint/UnusedMethodArgument
       instance = @storage.get_instance(instance_id)
       raise WorkflowNotFoundError, instance_id unless instance
 

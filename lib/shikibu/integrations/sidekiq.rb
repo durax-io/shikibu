@@ -36,6 +36,7 @@ module Shikibu
         # Worker for running workflows
         class WorkflowWorker
           include ::Sidekiq::Job
+
           sidekiq_options queue: 'shikibu', retry: 3
 
           def perform(workflow_class_name, input = {})
@@ -48,6 +49,7 @@ module Shikibu
         # Worker for resuming workflows
         class ResumeWorker
           include ::Sidekiq::Job
+
           sidekiq_options queue: 'shikibu', retry: 5
 
           def perform(instance_id)
@@ -61,6 +63,7 @@ module Shikibu
         # Worker for processing expired timers
         class TimerWorker
           include ::Sidekiq::Job
+
           sidekiq_options queue: 'shikibu', retry: 3
 
           def perform(instance_id, timer_id)
@@ -83,6 +86,7 @@ module Shikibu
         # Scheduler for checking timers (run with sidekiq-scheduler or similar)
         class TimerScheduler
           include ::Sidekiq::Job
+
           sidekiq_options queue: 'shikibu_scheduler', retry: false
 
           def perform

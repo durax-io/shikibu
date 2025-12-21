@@ -34,7 +34,7 @@ module Shikibu
       ctx.current_activity_id = activity_id
 
       # Check for cached result during replay
-      if ctx.replaying? && ctx.has_cached_result?(activity_id)
+      if ctx.replaying? && ctx.cached_result?(activity_id)
         cached = ctx.get_cached_result(activity_id)
         return cached[:result] if cached[:event_type] == EventType::ACTIVITY_COMPLETED
 

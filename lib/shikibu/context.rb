@@ -53,7 +53,7 @@ module Shikibu
     # Check if activity has cached result
     # @param activity_id [String] Activity ID
     # @return [Boolean]
-    def has_cached_result?(activity_id)
+    def cached_result?(activity_id)
       @history_cache.key?(activity_id)
     end
 
@@ -90,8 +90,8 @@ module Shikibu
     end
 
     # Execute a block within a transaction
-    def transaction(&block)
-      @storage.transaction(&block)
+    def transaction(&)
+      @storage.transaction(&)
     end
 
     # Check if currently in a transaction
@@ -131,7 +131,7 @@ module Shikibu
     # Restart workflow with new input (tail recursion pattern)
     # @param new_input [Hash] New input for the workflow
     def recur(**new_input)
-      raise RecurSignal.new(new_input)
+      raise RecurSignal, new_input
     end
 
     # Wait for a timer to expire
@@ -148,7 +148,7 @@ module Shikibu
       timer_id ||= generate_activity_id('timer')
 
       # Check if already expired in history
-      return get_cached_result(timer_id) if replaying? && has_cached_result?(timer_id)
+      return get_cached_result(timer_id) if replaying? && cached_result?(timer_id)
 
       # Register timer and suspend
       raise WaitForTimerSignal.new(

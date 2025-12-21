@@ -127,12 +127,12 @@ module Shikibu
     # @param retry_policy [RetryPolicy] Retry policy
     # @param block [Proc] Activity logic
     # @return [Object] Activity result
-    def activity(name, retry_policy: nil, &block)
+    def activity(name, retry_policy: nil, &)
       activity_id = ctx.generate_activity_id(name.to_s)
       ctx.current_activity_id = activity_id
 
       # Check for cached result during replay
-      if ctx.replaying? && ctx.has_cached_result?(activity_id)
+      if ctx.replaying? && ctx.cached_result?(activity_id)
         cached = ctx.get_cached_result(activity_id)
         handle_cached_result(activity_id, cached)
         return cached[:result] if cached[:event_type] == EventType::ACTIVITY_COMPLETED
@@ -142,7 +142,7 @@ module Shikibu
       end
 
       # Execute the activity
-      execute_activity(activity_id, name.to_s, retry_policy || RetryPolicy.default, &block)
+      execute_activity(activity_id, name.to_s, retry_policy || RetryPolicy.default, &)
     ensure
       ctx.current_activity_id = nil
     end

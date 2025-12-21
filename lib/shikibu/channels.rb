@@ -149,7 +149,7 @@ module Shikibu
                        end
 
       # Check cache during replay
-      if ctx.replaying? && ctx.has_cached_result?(activity_id)
+      if ctx.replaying? && ctx.cached_result?(activity_id)
         cached = ctx.get_cached_result(activity_id)
         return build_message_from_cached(cached) if cached[:event_type] == EventType::CHANNEL_MESSAGE_RECEIVED
 

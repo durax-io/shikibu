@@ -30,8 +30,16 @@ def setup_mysql_container
 end
 
 def cleanup_mysql_container
-  $mysql_container&.stop rescue nil
-  $mysql_container&.remove rescue nil
+  begin
+    $mysql_container&.stop
+  rescue StandardError
+    nil
+  end
+  begin
+    $mysql_container&.remove
+  rescue StandardError
+    nil
+  end
   $mysql_container = nil
   $mysql_database_url = nil
 end

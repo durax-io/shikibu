@@ -29,8 +29,16 @@ def setup_postgres_container
 end
 
 def cleanup_postgres_container
-  $pg_container&.stop rescue nil
-  $pg_container&.remove rescue nil
+  begin
+    $pg_container&.stop
+  rescue StandardError
+    nil
+  end
+  begin
+    $pg_container&.remove
+  rescue StandardError
+    nil
+  end
   $pg_container = nil
   $pg_database_url = nil
 end

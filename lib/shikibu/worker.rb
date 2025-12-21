@@ -116,7 +116,7 @@ module Shikibu
             storage.refresh_system_lock('shikibu_leader', worker_id, timeout: 30)
           end
 
-          interruptible_sleep(10 + rand * 3)
+          interruptible_sleep(10 + (rand * 3))
         rescue StandardError => e
           log_error('leader_election', e)
           interruptible_sleep(5)
@@ -323,7 +323,7 @@ module Shikibu
       base = WORKFLOW_POLL_INTERVAL
       exp = [consecutive_empty, 5].min
       backoff = base * (2**exp)
-      [backoff, 60].min + rand * 3
+      [backoff, 60].min + (rand * 3)
     end
 
     def interruptible_sleep(seconds)

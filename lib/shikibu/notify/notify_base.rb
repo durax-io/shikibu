@@ -16,7 +16,7 @@ module Shikibu
     class NotifyListener
       def start; end
       def stop; end
-      def subscribe(_channel, &_callback); end
+      def subscribe(_channel, &); end
       def unsubscribe(_channel); end
       def connected? = false
     end
@@ -25,6 +25,7 @@ module Shikibu
     # All methods are no-ops - polling-based updates only
     class NoopNotifyListener < NotifyListener
       def initialize
+        super
         @connected = false
       end
 
@@ -36,7 +37,7 @@ module Shikibu
         @connected = false
       end
 
-      def subscribe(_channel, &_callback)
+      def subscribe(_channel, &)
         # No-op: callbacks will never be called
       end
 

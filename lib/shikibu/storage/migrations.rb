@@ -88,7 +88,7 @@ module Shikibu
         # Apply pending migrations with version tracking
         def apply_pending_migrations(db, migration_dir)
           applied = get_applied_migrations(db)
-          migration_files = Dir.glob(File.join(migration_dir, '*.sql')).sort
+          migration_files = Dir.glob(File.join(migration_dir, '*.sql'))
           applied_versions = []
 
           migration_files.each do |file|
@@ -108,12 +108,12 @@ module Shikibu
         end
 
         # Acquire advisory lock for migrations (database-specific)
-        def with_migration_lock(db, db_type, &block)
+        def with_migration_lock(db, db_type, &)
           case db_type
           when 'postgresql'
-            with_postgres_lock(db, &block)
+            with_postgres_lock(db, &)
           when 'mysql'
-            with_mysql_lock(db, &block)
+            with_mysql_lock(db, &)
           else
             # SQLite doesn't need advisory locks (single-writer)
             yield true

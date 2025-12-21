@@ -34,6 +34,6 @@ module TestDatabase
   end
 
   def self.cleanup
-    File.delete('spec/test.db') if File.exist?('spec/test.db')
+    FileUtils.rm_f('spec/test.db')
   end
 end

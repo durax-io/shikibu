@@ -65,7 +65,8 @@ module Shikibu
       @channel = channel
       @existing_mode = existing_mode
       @requested_mode = requested_mode
-      super("Channel '#{channel}' is already configured as '#{existing_mode}' mode. Cannot subscribe with '#{requested_mode}' mode.")
+      super("Channel '#{channel}' is already configured as '#{existing_mode}' mode. " \
+            "Cannot subscribe with '#{requested_mode}' mode.")
     end
   end
 

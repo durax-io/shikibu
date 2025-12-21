@@ -33,8 +33,8 @@ module Shikibu
       # Transaction Management
       # ============================================
 
-      def transaction(&block)
-        @db.transaction(&block)
+      def transaction(&)
+        @db.transaction(&)
       end
 
       def in_transaction?
