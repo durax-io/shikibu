@@ -7,7 +7,7 @@ on:
     branches: [main]
 
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -19,5 +19,31 @@ jobs:
           bundler-cache: true
       - name: Run RuboCop
         run: bundle exec rubocop
-      - name: Run tests
-        run: bundle exec rspec
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+      - name: Run unit tests
+        run: bundle exec rspec --exclude-pattern 'spec/integration/**/*'
+
+  integration-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+      - name: Run PostgreSQL integration tests
+        run: RUN_INTEGRATION_TESTS=1 bundle exec rspec spec/integration/postgresql_spec.rb
+      - name: Run MySQL integration tests
+        run: RUN_INTEGRATION_TESTS=1 bundle exec rspec spec/integration/mysql_spec.rb
