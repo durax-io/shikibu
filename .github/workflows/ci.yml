@@ -17,7 +17,13 @@ jobs:
         with:
           ruby-version: '3.3'
           bundler-cache: true
+      - name: Debug info
+        run: |
+          ruby --version
+          bundle --version
+          bundle exec rubocop --version
       - name: Run RuboCop
-        run: bundle exec rubocop
+        run: bundle exec rubocop --debug
+        timeout-minutes: 5
       - name: Run tests
         run: bundle exec rspec
