@@ -23,7 +23,7 @@ jobs:
           bundle --version
           bundle exec rubocop --version
       - name: Run RuboCop
-        run: bundle exec rubocop --parallel=false
+        run: bundle exec rubocop --no-parallel
         timeout-minutes: 5
       - name: Run tests
         run: bundle exec rspec
