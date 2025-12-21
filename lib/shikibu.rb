@@ -27,9 +27,35 @@ module Shikibu
       workflow_registry[name]
     end
 
-    # Clear all registered workflows (mainly for testing)
+    # Registry for compensation functions (Romancy/Edda compatible)
+    def compensation_registry
+      @compensation_registry ||= {}
+    end
+
+    # Register a compensation function
+    # @param name [Symbol, String] Compensation function name
+    # @param block [Proc] Compensation logic
+    # @example
+    #   Shikibu.register_compensation(:refund_payment) do |ctx, payment_id:|
+    #     PaymentService.refund(payment_id)
+    #   end
+    def register_compensation(name, &block)
+      compensation_registry[name.to_s] = block
+    end
+
+    # Get a registered compensation function by name
+    # @param name [String] Compensation function name
+    # @return [Proc, nil] Compensation function or nil if not found
+    def get_compensation(name)
+      return nil if name.nil?
+
+      compensation_registry[name.to_s]
+    end
+
+    # Clear all registered workflows and compensations (mainly for testing)
     def clear_registry!
       @workflow_registry = {}
+      @compensation_registry = {}
       @app = nil
     end
 
@@ -110,6 +136,7 @@ require_relative 'shikibu/workflow'
 require_relative 'shikibu/activity'
 require_relative 'shikibu/storage/migrations'
 require_relative 'shikibu/storage/sequel_storage'
+require_relative 'shikibu/outbox/relayer'
 require_relative 'shikibu/replay'
 require_relative 'shikibu/worker'
 require_relative 'shikibu/app'

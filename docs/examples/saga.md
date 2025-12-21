@@ -7,6 +7,24 @@ Complete examples of the Saga pattern for distributed transactions.
 A full order processing workflow with compensation:
 
 ```ruby
+# config/initializers/shikibu_compensations.rb
+# Register all compensation functions at startup
+
+Shikibu.register_compensation(:release_inventory) do |ctx, reservation_id:|
+  InventoryService.release(reservation_id)
+end
+
+Shikibu.register_compensation(:void_payment_auth) do |ctx, authorization_id:|
+  PaymentService.void(authorization_id)
+end
+
+Shikibu.register_compensation(:refund_payment) do |ctx, transaction_id:|
+  PaymentService.refund(transaction_id)
+end
+```
+
+```ruby
+# app/workflows/order_saga.rb
 class OrderSaga < Shikibu::Workflow
   workflow_name 'order_saga'
 
@@ -20,7 +38,7 @@ class OrderSaga < Shikibu::Workflow
     reservation = activity :reserve_inventory do
       InventoryService.reserve(items)
     end
-    on_failure { InventoryService.release(reservation[:reservation_id]) }
+    on_failure :release_inventory, reservation_id: reservation[:reservation_id]
 
     # Step 3: Authorize payment
     auth = activity :authorize_payment do
@@ -30,13 +48,13 @@ class OrderSaga < Shikibu::Workflow
         payment_method: payment_method
       )
     end
-    on_failure { PaymentService.void(auth[:authorization_id]) }
+    on_failure :void_payment_auth, authorization_id: auth[:authorization_id]
 
     # Step 4: Capture payment
     payment = activity :capture_payment do
       PaymentService.capture(auth[:authorization_id])
     end
-    on_failure { PaymentService.refund(payment[:transaction_id]) }
+    on_failure :refund_payment, transaction_id: payment[:transaction_id]
 
     # Step 5: Create shipping
     shipping = activity :create_shipping do
@@ -79,6 +97,25 @@ end
 Book flight, hotel, and car with compensation:
 
 ```ruby
+# Register compensations
+Shikibu.register_compensation(:cancel_flight) do |ctx, booking_id:|
+  FlightService.cancel(booking_id)
+end
+
+Shikibu.register_compensation(:cancel_hotel) do |ctx, booking_id:|
+  HotelService.cancel(booking_id)
+end
+
+Shikibu.register_compensation(:cancel_car) do |ctx, booking_id:|
+  CarRentalService.cancel(booking_id)
+end
+
+Shikibu.register_compensation(:refund_travel_payment) do |ctx, transaction_id:|
+  PaymentService.refund(transaction_id)
+end
+```
+
+```ruby
 class TravelBookingSaga < Shikibu::Workflow
   workflow_name 'travel_booking'
 
@@ -94,7 +131,7 @@ class TravelBookingSaga < Shikibu::Workflow
           passengers: trip[:passengers]
         )
       end
-      on_failure { FlightService.cancel(results[:flight][:booking_id]) }
+      on_failure :cancel_flight, booking_id: results[:flight][:booking_id]
     end
 
     # Book hotel
@@ -108,7 +145,7 @@ class TravelBookingSaga < Shikibu::Workflow
           rooms: trip[:hotel][:rooms]
         )
       end
-      on_failure { HotelService.cancel(results[:hotel][:booking_id]) }
+      on_failure :cancel_hotel, booking_id: results[:hotel][:booking_id]
     end
 
     # Book car
@@ -122,7 +159,7 @@ class TravelBookingSaga < Shikibu::Workflow
           pickup_location: trip[:car][:location]
         )
       end
-      on_failure { CarRentalService.cancel(results[:car][:booking_id]) }
+      on_failure :cancel_car, booking_id: results[:car][:booking_id]
     end
 
     # Charge customer (after all bookings succeed)
@@ -134,7 +171,7 @@ class TravelBookingSaga < Shikibu::Workflow
         description: "Travel booking #{booking_id}"
       )
     end
-    on_failure { PaymentService.refund(payment[:transaction_id]) }
+    on_failure :refund_travel_payment, transaction_id: payment[:transaction_id]
 
     # Send confirmation
     activity :send_confirmation do
@@ -170,6 +207,17 @@ end
 Transfer money between accounts:
 
 ```ruby
+# Register compensations
+Shikibu.register_compensation(:reverse_debit) do |ctx, account_id:, amount:, reference:|
+  AccountService.credit(account_id, amount, "Reversal: #{reference}")
+end
+
+Shikibu.register_compensation(:reverse_credit) do |ctx, account_id:, amount:, reference:|
+  AccountService.debit(account_id, amount, "Reversal: #{reference}")
+end
+```
+
+```ruby
 class MoneyTransferSaga < Shikibu::Workflow
   workflow_name 'money_transfer'
 
@@ -201,7 +249,7 @@ class MoneyTransferSaga < Shikibu::Workflow
         reference: transfer_id
       )
     end
-    on_failure { AccountService.credit(from_account, amount, "Reversal: #{transfer_id}") }
+    on_failure :reverse_debit, account_id: from_account, amount: amount, reference: transfer_id
 
     # Credit destination account
     credit = activity :credit_account do
@@ -211,7 +259,7 @@ class MoneyTransferSaga < Shikibu::Workflow
         reference: transfer_id
       )
     end
-    on_failure { AccountService.debit(to_account, amount, "Reversal: #{transfer_id}") }
+    on_failure :reverse_credit, account_id: to_account, amount: amount, reference: transfer_id
 
     # Record transfer
     activity :record_transfer do
@@ -352,8 +400,22 @@ RSpec.describe OrderSaga do
     )
   end
 
-  before { app.register(OrderSaga) }
-  after { app.shutdown }
+  before do
+    # Register compensations for testing
+    Shikibu.register_compensation(:release_inventory) do |ctx, reservation_id:|
+      InventoryService.release(reservation_id)
+    end
+    Shikibu.register_compensation(:void_payment_auth) do |ctx, authorization_id:|
+      PaymentService.void(authorization_id)
+    end
+
+    app.register(OrderSaga)
+  end
+
+  after do
+    app.shutdown
+    Shikibu.compensation_registry.clear
+  end
 
   describe 'successful order' do
     it 'completes all steps' do
@@ -409,3 +471,4 @@ end
 4. **Handle partial failures** - Some compensations might fail
 5. **Test failure scenarios** - Ensure compensations work correctly
 6. **Consider timeout compensation** - Use `wait_event` with timeout and compensate on timeout
+7. **Register compensations at startup** - Put them in initializers for crash recovery

@@ -67,6 +67,11 @@ Shikibu runs as a lightweight library in your applications, with all workflow st
 ```ruby
 require 'shikibu'
 
+# Register compensation functions (global registry)
+Shikibu.register_compensation(:refund_payment) do |ctx, order_id:|
+  PaymentService.refund(order_id)
+end
+
 class OrderSaga < Shikibu::Workflow
   workflow_name 'order_saga'
 
@@ -77,7 +82,7 @@ class OrderSaga < Shikibu::Workflow
     end
 
     # Compensation on failure (Saga pattern)
-    on_failure { PaymentService.refund(order_id) }
+    on_failure :refund_payment, order_id: order_id
 
     { status: 'completed', order_id: order_id, payment: result }
   end
@@ -212,6 +217,15 @@ Shikibu ensures workflow progress is never lost through **deterministic replay**
 When a workflow fails, Shikibu automatically executes compensation functions for **already-executed activities in reverse order**:
 
 ```ruby
+# Register compensation functions (supports crash recovery)
+Shikibu.register_compensation(:cancel_reservation) do |ctx, order_id:|
+  InventoryService.cancel_reservation(order_id)
+end
+
+Shikibu.register_compensation(:refund_payment) do |ctx, order_id:|
+  PaymentService.refund(order_id)
+end
+
 class OrderSaga < Shikibu::Workflow
   workflow_name 'order_saga'
 
@@ -220,13 +234,13 @@ class OrderSaga < Shikibu::Workflow
     activity :reserve_inventory do
       InventoryService.reserve(order_id)
     end
-    on_failure { InventoryService.cancel_reservation(order_id) }
+    on_failure :cancel_reservation, order_id: order_id
 
     # Step 2: Process payment
     activity :process_payment do
       PaymentService.charge(order_id, amount)
     end
-    on_failure { PaymentService.refund(order_id) }
+    on_failure :refund_payment, order_id: order_id
 
     # Step 3: If this fails, compensations run in reverse order:
     # → refund payment → cancel reservation

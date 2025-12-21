@@ -4,7 +4,7 @@ module Shikibu
   # Context object passed to workflow execution
   # Provides access to workflow state, history, and operations
   class WorkflowContext
-    attr_reader :instance_id, :workflow_name, :worker_id, :storage, :hooks
+    attr_reader :instance_id, :workflow_name, :worker_id, :storage, :hooks, :last_activity_id
     attr_accessor :current_activity_id
 
     def initialize(
@@ -26,6 +26,12 @@ module Shikibu
       @activity_counters = Hash.new(0)
       @compensations = []
       @direct_subscriptions = Set.new
+      @last_activity_id = nil
+    end
+
+    # Record the last completed activity ID (for on_failure to reference)
+    def record_last_activity_id(activity_id)
+      @last_activity_id = activity_id
     end
 
     # Check if currently replaying from history
@@ -64,17 +70,22 @@ module Shikibu
       @history_cache[activity_id] = result
     end
 
-    # Register a compensation action
-    # @param activity_name [String] Compensation function name
+    # Register a compensation action (Romancy/Edda compatible)
+    # @param activity_id [String] Activity ID that this compensation is for
+    # @param compensation_name [String] Compensation function name (from registry)
     # @param args [Hash] Arguments for compensation
-    def register_compensation(activity_name, args = {})
-      @compensations << { activity_name: activity_name, args: args }
+    def register_compensation(activity_id:, compensation_name:, args:)
+      @compensations << {
+        activity_id: activity_id,
+        compensation_name: compensation_name,
+        args: args
+      }
 
       # Also persist to storage
       @storage.push_compensation(
         instance_id: @instance_id,
-        activity_id: @current_activity_id || 'unknown',
-        activity_name: activity_name,
+        activity_id: activity_id,
+        activity_name: compensation_name,
         args: args
       )
     end

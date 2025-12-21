@@ -45,6 +45,9 @@ module Shikibu
       instance = storage.get_instance(instance_id)
       raise WorkflowNotFoundError, instance_id unless instance
 
+      # Handle crash recovery for compensating workflows (Romancy/Edda compatible)
+      return resume_compensating_workflow(instance_id) if instance[:status] == Status::COMPENSATING
+
       workflow_class = Shikibu.get_workflow(instance[:workflow_name])
       raise WorkflowNotRegisteredError, instance[:workflow_name] unless workflow_class
 
@@ -58,6 +61,110 @@ module Shikibu
         instance[:input_data],
         replaying: true,
         history_cache: history_cache
+      )
+    end
+
+    # Resume a workflow that was in compensating state when it crashed
+    # This executes remaining compensations from DB using the global registry
+    # @param instance_id [String] Instance ID
+    # @return [nil]
+    def resume_compensating_workflow(instance_id)
+      # Acquire lock
+      raise LockNotAcquiredError, instance_id unless storage.try_acquire_lock(instance_id, worker_id, timeout: 300)
+
+      begin
+        execute_compensations_from_db(instance_id)
+
+        # Clear compensations and update status
+        storage.clear_compensations(instance_id)
+        storage.update_instance_status(instance_id, Status::FAILED)
+
+        nil
+      ensure
+        storage.release_lock(instance_id, worker_id)
+      end
+    end
+
+    # Execute compensations from DB (for crash recovery)
+    # Uses global registry to find compensation functions
+    # @param instance_id [String] Instance ID
+    def execute_compensations_from_db(instance_id)
+      compensations = storage.get_compensations(instance_id)
+
+      # Get already executed compensation IDs from history (idempotency)
+      history = storage.get_history(instance_id)
+      executed_ids = history
+                     .select { |e| e[:event_type] == EventType::COMPENSATION_EXECUTED }
+                     .map { |e| e[:data]&.dig(:compensation_id) }
+                     .compact
+                     .to_set
+
+      # Execute each compensation in order (already LIFO from DB)
+      compensations.each do |comp|
+        next if executed_ids.include?(comp[:id])
+
+        execute_compensation_from_registry(instance_id, comp)
+      end
+    end
+
+    # Execute a single compensation from registry
+    # @param instance_id [String] Instance ID
+    # @param comp [Hash] Compensation record from DB
+    def execute_compensation_from_registry(instance_id, comp)
+      compensation_fn = Shikibu.get_compensation(comp[:activity_name])
+
+      if compensation_fn.nil?
+        # Inline block or unregistered compensation - cannot recover, skip with warning
+        record_compensation_skipped(instance_id, comp)
+        return
+      end
+
+      # Execute the compensation
+      args = comp[:args] || {}
+      symbolized_args = args.transform_keys(&:to_sym)
+      compensation_fn.call(nil, **symbolized_args)
+
+      # Record success
+      storage.append_history(
+        instance_id: instance_id,
+        activity_id: "compensation:#{comp[:id]}",
+        event_type: EventType::COMPENSATION_EXECUTED,
+        event_data: {
+          compensation_id: comp[:id],
+          activity_id: comp[:activity_id],
+          activity_name: comp[:activity_name]
+        }
+      )
+    rescue StandardError => e
+      # Record failure but continue
+      storage.append_history(
+        instance_id: instance_id,
+        activity_id: "compensation:#{comp[:id]}",
+        event_type: EventType::COMPENSATION_FAILED,
+        event_data: {
+          compensation_id: comp[:id],
+          activity_id: comp[:activity_id],
+          activity_name: comp[:activity_name],
+          error_type: e.class.name,
+          error_message: e.message
+        }
+      )
+    end
+
+    # Record that a compensation was skipped (inline or unregistered)
+    def record_compensation_skipped(instance_id, comp)
+      storage.append_history(
+        instance_id: instance_id,
+        activity_id: "compensation:#{comp[:id]}",
+        event_type: EventType::COMPENSATION_FAILED,
+        event_data: {
+          compensation_id: comp[:id],
+          activity_id: comp[:activity_id],
+          activity_name: comp[:activity_name],
+          error_type: 'CompensationNotFound',
+          error_message: "Compensation '#{comp[:activity_name]}' not found in registry " \
+                         '(inline blocks cannot be recovered after crash)'
+        }
       )
     end
 
@@ -119,7 +226,7 @@ module Shikibu
         hooks&.on_workflow_cancelled&.call(instance_id, workflow_class.workflow_name)
         raise
       rescue StandardError => e
-        handle_failure(instance_id, workflow_class, e)
+        handle_failure(instance_id, workflow_class, workflow, e)
         raise
       ensure
         storage.release_lock(instance_id, worker_id)
@@ -182,7 +289,7 @@ module Shikibu
       # The new instance will be picked up by the worker
     end
 
-    def handle_failure(instance_id, workflow_class, error)
+    def handle_failure(instance_id, workflow_class, workflow, error)
       # Record failure in history
       storage.append_history(
         instance_id: instance_id,
@@ -197,44 +304,17 @@ module Shikibu
       # Update status to compensating
       storage.update_instance_status(instance_id, Status::COMPENSATING)
 
-      # Execute compensations
-      execute_compensations(instance_id)
+      # Execute compensations via workflow instance (LIFO order)
+      workflow.run_compensations
+
+      # Clear compensation records from database
+      storage.clear_compensations(instance_id)
 
       # Update final status
       storage.update_instance_status(instance_id, Status::FAILED)
 
       # Call hooks
       hooks&.on_workflow_failed&.call(instance_id, workflow_class.workflow_name, error)
-    end
-
-    def execute_compensations(instance_id)
-      compensations = storage.get_compensations(instance_id)
-
-      compensations.each do |comp|
-        # Look up compensation handler
-        # In real implementation, this would call the registered compensation
-        # For now, we just record that it was executed
-
-        storage.append_history(
-          instance_id: instance_id,
-          activity_id: "compensation:#{comp[:activity_id]}",
-          event_type: EventType::COMPENSATION_EXECUTED,
-          event_data: { activity_name: comp[:activity_name], args: comp[:args] }
-        )
-      rescue StandardError => e
-        storage.append_history(
-          instance_id: instance_id,
-          activity_id: "compensation:#{comp[:activity_id]}",
-          event_type: EventType::COMPENSATION_FAILED,
-          event_data: {
-            activity_name: comp[:activity_name],
-            error_type: e.class.name,
-            error_message: e.message
-          }
-        )
-      end
-
-      storage.clear_compensations(instance_id)
     end
 
     def cleanup_subscriptions(ctx)

@@ -135,6 +135,7 @@ module Shikibu
       if ctx.replaying? && ctx.cached_result?(activity_id)
         cached = ctx.get_cached_result(activity_id)
         handle_cached_result(activity_id, cached)
+        ctx.record_last_activity_id(activity_id)
         return cached[:result] if cached[:event_type] == EventType::ACTIVITY_COMPLETED
 
         # Re-raise cached error
@@ -142,23 +143,49 @@ module Shikibu
       end
 
       # Execute the activity
-      execute_activity(activity_id, name.to_s, retry_policy || RetryPolicy.default, &)
+      result = execute_activity(activity_id, name.to_s, retry_policy || RetryPolicy.default, &)
+      ctx.record_last_activity_id(activity_id)
+      result
     ensure
       ctx.current_activity_id = nil
     end
 
-    # Register a compensation action to run on failure
-    # @param block [Proc] Compensation logic
-    def on_failure(&block)
+    # Register a compensation action to run on failure (Romancy/Edda compatible)
+    #
+    # @example
+    #   # First register the compensation function
+    #   Shikibu.register_compensation(:refund_payment) do |ctx, payment_id:|
+    #     PaymentService.refund(payment_id)
+    #   end
+    #
+    #   # Then use it in workflow
+    #   result = activity :charge_payment do
+    #     PaymentService.charge(order_id, amount)
+    #   end
+    #   on_failure :refund_payment, payment_id: result[:id]
+    #
+    # @param name [Symbol, String] Compensation function name (registered via Shikibu.register_compensation)
+    # @param args [Hash] Arguments to pass to the compensation function
+    def on_failure(name, **args)
+      # Use last_activity_id since current_activity_id is cleared after activity completes
+      activity_id = ctx.last_activity_id
+      compensation_name = name.to_s
+
+      # Get the compensation function from registry
+      compensation_fn = Shikibu.get_compensation(compensation_name)
+      raise ArgumentError, "Compensation '#{compensation_name}' not registered" if compensation_fn.nil?
+
       @pending_compensations << {
-        activity_id: ctx.current_activity_id,
-        block: block
+        activity_id: activity_id,
+        compensation_name: compensation_name,
+        args: args,
+        block: proc { compensation_fn.call(ctx, **args) }
       }
 
-      # Store in context for persistence
       ctx.register_compensation(
-        "compensation:#{ctx.current_activity_id}",
-        { activity_id: ctx.current_activity_id }
+        activity_id: activity_id,
+        compensation_name: compensation_name,
+        args: args
       )
     end
 
@@ -208,7 +235,73 @@ module Shikibu
       ctx.instance_id
     end
 
+    # Execute registered compensations in reverse order (LIFO)
+    # Called by ReplayEngine on workflow failure
+    # Implements Romancy/Edda compatible idempotency checking
+    def run_compensations
+      # Get compensations from DB to have table IDs (for Romancy/Edda compatibility)
+      db_compensations = ctx.storage.get_compensations(ctx.instance_id)
+
+      # Get already executed compensation IDs from history (idempotency check)
+      executed_ids = executed_compensation_ids
+
+      # Build a lookup from activity_id to DB compensation record
+      db_lookup = db_compensations.each_with_object({}) do |comp, hash|
+        hash[comp[:activity_id]] = comp
+      end
+
+      # Execute compensations in reverse order (LIFO)
+      @pending_compensations.reverse.each do |comp|
+        db_comp = db_lookup[comp[:activity_id]]
+        compensation_id = db_comp&.dig(:id)
+
+        # Skip if already executed (idempotency)
+        next if compensation_id && executed_ids.include?(compensation_id)
+
+        execute_single_compensation(comp, compensation_id)
+      end
+    end
+
     private
+
+    def executed_compensation_ids
+      history = ctx.storage.get_history(ctx.instance_id)
+      history
+        .select { |e| e[:event_type] == EventType::COMPENSATION_EXECUTED }
+        .map { |e| e[:data]&.dig(:compensation_id) }
+        .compact
+        .to_set
+    end
+
+    def execute_single_compensation(comp, compensation_id)
+      comp[:block].call
+
+      # Record successful compensation (Romancy/Edda compatible format)
+      ctx.storage.append_history(
+        instance_id: ctx.instance_id,
+        activity_id: "compensation:#{compensation_id || comp[:activity_id]}",
+        event_type: EventType::COMPENSATION_EXECUTED,
+        event_data: {
+          compensation_id: compensation_id,
+          activity_id: comp[:activity_id],
+          activity_name: comp[:compensation_name]
+        }
+      )
+    rescue StandardError => e
+      # Record failed compensation but continue with others
+      ctx.storage.append_history(
+        instance_id: ctx.instance_id,
+        activity_id: "compensation:#{compensation_id || comp[:activity_id]}",
+        event_type: EventType::COMPENSATION_FAILED,
+        event_data: {
+          compensation_id: compensation_id,
+          activity_id: comp[:activity_id],
+          activity_name: comp[:compensation_name],
+          error_type: e.class.name,
+          error_message: e.message
+        }
+      )
+    end
 
     def execute_activity(activity_id, name, retry_policy, &block)
       attempt = 0
