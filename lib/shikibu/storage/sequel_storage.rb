@@ -722,19 +722,41 @@ module Shikibu
 
       def get_next_competing_message(channel, _instance_id)
         # Find unclaimed message
-        @db[:channel_messages]
-          .left_join(:channel_message_claims, message_id: :message_id)
-          .where(Sequel[:channel_messages][:channel] => channel)
-          .where(Sequel[:channel_message_claims][:message_id] => nil)
-          .order(Sequel[:channel_messages][:published_at])
-          .select(Sequel[:channel_messages].*)
-          .first
+        row = @db[:channel_messages]
+              .left_join(:channel_message_claims, message_id: :message_id)
+              .where(Sequel[:channel_messages][:channel] => channel)
+              .where(Sequel[:channel_message_claims][:message_id] => nil)
+              .order(Sequel[:channel_messages][:published_at])
+              .select(Sequel[:channel_messages].*)
+              .first
+        deserialize_channel_message(row)
       end
 
       def get_next_broadcast_message(channel, _instance_id, cursor_id)
         query = @db[:channel_messages].where(channel: channel)
         query = query.where { id > cursor_id } if cursor_id
-        query.order(:id).first
+        row = query.order(:id).first
+        deserialize_channel_message(row)
+      end
+
+      def deserialize_channel_message(row)
+        return nil unless row
+
+        data = if row[:data_type] == DataType::BINARY
+                 row[:data_binary]
+               else
+                 parse_json(row[:data])
+               end
+        metadata = parse_json(row[:metadata])
+
+        {
+          id: row[:id],
+          message_id: row[:message_id],
+          channel: row[:channel],
+          data: data,
+          metadata: metadata,
+          published_at: row[:published_at]
+        }
       end
     end
   end

@@ -141,13 +141,13 @@ RSpec.describe Shikibu::Channels do
     it 'includes source metadata' do
       described_class.publish(ctx, 'events', { type: 'test' }, metadata: { custom: 'value' })
 
-      row = storage.get_next_message(
+      msg = storage.get_next_message(
         channel: 'events',
         mode: Shikibu::ChannelMode::COMPETING,
         instance_id: 'consumer'
       )
 
-      metadata = JSON.parse(row[:metadata], symbolize_names: true)
+      metadata = msg[:metadata]
       expect(metadata[:source_instance_id]).to eq(instance_id)
       expect(metadata[:source_workflow]).to eq('test_workflow')
       expect(metadata[:custom]).to eq('value')
@@ -246,14 +246,14 @@ RSpec.describe Shikibu::Channels do
       expect(message_id).not_to be_nil
 
       # Check message is in the direct channel
-      row = storage.get_next_message(
+      msg = storage.get_next_message(
         channel: "results:#{target_id}",
         mode: Shikibu::ChannelMode::COMPETING,
         instance_id: target_id
       )
 
-      expect(row).not_to be_nil
-      metadata = JSON.parse(row[:metadata], symbolize_names: true)
+      expect(msg).not_to be_nil
+      metadata = msg[:metadata]
       expect(metadata[:target_instance_id]).to eq(target_id)
     end
   end

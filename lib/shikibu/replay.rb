@@ -329,12 +329,23 @@ module Shikibu
     def build_history_cache(history)
       cache = {}
       history.each do |event|
-        cache[event[:activity_id]] = {
-          event_type: event[:event_type],
-          result: event[:data]&.dig(:result),
-          error_type: event[:data]&.dig(:error_type),
-          error_message: event[:data]&.dig(:error_message)
-        }
+        event_type = event[:event_type]
+        data = event[:data]
+
+        cache[event[:activity_id]] = case event_type
+                                     when EventType::CHANNEL_MESSAGE_RECEIVED, EventType::MESSAGE_TIMEOUT,
+                                          EventType::TIMER_EXPIRED
+                                       # For channel messages and timer events, preserve the full data structure
+                                       { event_type: event_type, data: data }
+                                     else
+                                       # For activity completed/failed
+                                       {
+                                         event_type: event_type,
+                                         result: data&.dig(:result),
+                                         error_type: data&.dig(:error_type),
+                                         error_message: data&.dig(:error_message)
+                                       }
+                                     end
       end
       cache
     end
