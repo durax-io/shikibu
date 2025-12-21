@@ -33,8 +33,43 @@ module Shikibu
       # Transaction Management
       # ============================================
 
+      # Thread-local storage for transaction state
+      # Tracks nesting depth and post-commit callbacks
+      def transaction_state
+        Thread.current[:shikibu_tx_state] ||= { depth: 0, callbacks: [] }
+      end
+
+      # Register a callback to be executed after successful commit of the outermost transaction
+      # @param block [Proc] The callback to execute after commit
+      # @raise [RuntimeError] If called outside of a transaction
+      def register_post_commit_callback(&block)
+        raise 'Not in transaction' unless in_transaction?
+
+        transaction_state[:callbacks] << block
+      end
+
       def transaction(&)
-        @db.transaction(&)
+        state = transaction_state
+        state[:depth] += 1
+        committed = false
+
+        begin
+          result = @db.transaction(&)
+          committed = true
+
+          # Execute callbacks only after successful commit of outermost transaction
+          if state[:depth] == 1
+            callbacks = state[:callbacks].dup
+            state[:callbacks].clear
+            callbacks.each(&:call)
+          end
+
+          result
+        ensure
+          state[:depth] -= 1
+          # Clear callbacks on rollback (when not committed) at outermost level
+          state[:callbacks].clear if state[:depth].zero? && !committed
+        end
       end
 
       def in_transaction?
@@ -405,8 +440,15 @@ module Shikibu
           )
         end
 
-        # Send NOTIFY for new message
-        send_notify(Notify::Channel::CHANNEL_MESSAGE, { ch: channel, msg_id: message_id })
+        # Send NOTIFY for new message (deferred if in transaction)
+        notify_payload = { ch: channel, msg_id: message_id }
+        if in_transaction?
+          register_post_commit_callback do
+            send_notify(Notify::Channel::CHANNEL_MESSAGE, notify_payload)
+          end
+        else
+          send_notify(Notify::Channel::CHANNEL_MESSAGE, notify_payload)
+        end
 
         message_id
       end
@@ -588,8 +630,15 @@ module Shikibu
           )
         end
 
-        # Send NOTIFY for new outbox event
-        send_notify(Notify::Channel::OUTBOX_PENDING, { evt_id: event_id, evt_type: event_type })
+        # Send NOTIFY for new outbox event (deferred if in transaction)
+        notify_payload = { evt_id: event_id, evt_type: event_type }
+        if in_transaction?
+          register_post_commit_callback do
+            send_notify(Notify::Channel::OUTBOX_PENDING, notify_payload)
+          end
+        else
+          send_notify(Notify::Channel::OUTBOX_PENDING, notify_payload)
+        end
       end
 
       def get_pending_outbox_events(limit: 100)

@@ -364,4 +364,192 @@ RSpec.describe Shikibu::Storage::SequelStorage do
       end
     end
   end
+
+  describe 'post-commit callbacks' do
+    describe '#register_post_commit_callback' do
+      it 'raises error when called outside of transaction' do
+        expect { storage.register_post_commit_callback { puts 'test' } }
+          .to raise_error(RuntimeError, 'Not in transaction')
+      end
+
+      it 'executes callback after successful commit' do
+        callback_executed = false
+
+        storage.transaction do
+          storage.register_post_commit_callback do
+            callback_executed = true
+          end
+          expect(callback_executed).to be false # Not yet executed
+        end
+
+        expect(callback_executed).to be true # Executed after commit
+      end
+
+      it 'executes multiple callbacks in registration order' do
+        order = []
+
+        storage.transaction do
+          storage.register_post_commit_callback { order << 1 }
+          storage.register_post_commit_callback { order << 2 }
+          storage.register_post_commit_callback { order << 3 }
+        end
+
+        expect(order).to eq([1, 2, 3])
+      end
+
+      it 'does not execute callbacks on rollback' do
+        callback_executed = false
+
+        expect do
+          storage.transaction do
+            storage.register_post_commit_callback do
+              callback_executed = true
+            end
+            raise 'Simulated error'
+          end
+        end.to raise_error(RuntimeError, 'Simulated error')
+
+        expect(callback_executed).to be false
+      end
+    end
+
+    describe 'nested transactions' do
+      it 'executes callbacks only after outermost transaction commits' do
+        callback_executed = false
+        inner_complete = false
+
+        storage.transaction do
+          storage.transaction do
+            storage.register_post_commit_callback do
+              callback_executed = true
+            end
+            inner_complete = true
+          end
+          # Inner transaction completed but callbacks not yet executed
+          expect(inner_complete).to be true
+          expect(callback_executed).to be false
+        end
+
+        # Callbacks executed after outermost transaction commits
+        expect(callback_executed).to be true
+      end
+
+      it 'clears callbacks when inner transaction fails and propagates to outer' do
+        callback_executed = false
+
+        expect do
+          storage.transaction do
+            storage.transaction do
+              storage.register_post_commit_callback do
+                callback_executed = true
+              end
+              raise 'Inner error'
+            end
+          end
+        end.to raise_error(RuntimeError, 'Inner error')
+
+        expect(callback_executed).to be false
+      end
+    end
+
+    describe 'integration with publish_message' do
+      it 'defers send_notify when in transaction' do
+        notify_calls = []
+
+        # Mock send_notify by enabling notifications temporarily
+        allow(storage).to receive(:send_notify) do |channel, payload|
+          notify_calls << { channel: channel, payload: payload }
+        end
+        storage.notify_enabled = true
+
+        storage.transaction do
+          storage.publish_message(channel: 'test-ch', data: { foo: 'bar' })
+          # send_notify should not have been called yet
+          expect(notify_calls).to be_empty
+        end
+
+        # send_notify should have been called after commit
+        expect(notify_calls.length).to eq(1)
+        expect(notify_calls[0][:channel]).to eq(Shikibu::Notify::Channel::CHANNEL_MESSAGE)
+      end
+
+      it 'does not call send_notify when transaction rolls back' do
+        notify_calls = []
+
+        allow(storage).to receive(:send_notify) do |channel, payload|
+          notify_calls << { channel: channel, payload: payload }
+        end
+        storage.notify_enabled = true
+
+        expect do
+          storage.transaction do
+            storage.publish_message(channel: 'test-ch', data: { foo: 'bar' })
+            raise 'Rollback!'
+          end
+        end.to raise_error(RuntimeError, 'Rollback!')
+
+        expect(notify_calls).to be_empty
+      end
+
+      it 'calls send_notify immediately when not in transaction' do
+        notify_calls = []
+
+        allow(storage).to receive(:send_notify) do |channel, payload|
+          notify_calls << { channel: channel, payload: payload }
+        end
+        storage.notify_enabled = true
+
+        storage.publish_message(channel: 'test-ch', data: { foo: 'bar' })
+
+        expect(notify_calls.length).to eq(1)
+      end
+    end
+
+    describe 'integration with add_outbox_event' do
+      it 'defers send_notify when in transaction' do
+        notify_calls = []
+
+        allow(storage).to receive(:send_notify) do |channel, payload|
+          notify_calls << { channel: channel, payload: payload }
+        end
+        storage.notify_enabled = true
+
+        storage.transaction do
+          storage.add_outbox_event(
+            event_id: 'evt-1',
+            event_type: 'order.created',
+            event_source: 'test',
+            event_data: {}
+          )
+          expect(notify_calls).to be_empty
+        end
+
+        expect(notify_calls.length).to eq(1)
+        expect(notify_calls[0][:channel]).to eq(Shikibu::Notify::Channel::OUTBOX_PENDING)
+      end
+
+      it 'does not call send_notify when transaction rolls back' do
+        notify_calls = []
+
+        allow(storage).to receive(:send_notify) do |channel, payload|
+          notify_calls << { channel: channel, payload: payload }
+        end
+        storage.notify_enabled = true
+
+        expect do
+          storage.transaction do
+            storage.add_outbox_event(
+              event_id: 'evt-1',
+              event_type: 'order.created',
+              event_source: 'test',
+              event_data: {}
+            )
+            raise 'Rollback!'
+          end
+        end.to raise_error(RuntimeError, 'Rollback!')
+
+        expect(notify_calls).to be_empty
+      end
+    end
+  end
 end

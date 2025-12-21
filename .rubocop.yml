@@ -18,13 +18,13 @@ Metrics/BlockLength:
     - 'spec/**/*'
 
 Metrics/ClassLength:
-  Max: 700
+  Max: 710
 
 Metrics/ModuleLength:
   Max: 300
 
 Metrics/AbcSize:
-  Max: 55
+  Max: 60
 
 Metrics/CyclomaticComplexity:
   Max: 15

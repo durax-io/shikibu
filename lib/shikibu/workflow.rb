@@ -279,21 +279,24 @@ module Shikibu
     end
 
     def execute_single_compensation(comp, compensation_id)
-      comp[:block].call
+      # Execute compensation and record result atomically in a transaction
+      ctx.storage.transaction do
+        comp[:block].call
 
-      # Record successful compensation (Romancy/Edda compatible format)
-      ctx.storage.append_history(
-        instance_id: ctx.instance_id,
-        activity_id: "compensation:#{compensation_id || comp[:activity_id]}",
-        event_type: EventType::COMPENSATION_EXECUTED,
-        event_data: {
-          compensation_id: compensation_id,
-          activity_id: comp[:activity_id],
-          activity_name: comp[:compensation_name]
-        }
-      )
+        # Record successful compensation (Romancy/Edda compatible format)
+        ctx.storage.append_history(
+          instance_id: ctx.instance_id,
+          activity_id: "compensation:#{compensation_id || comp[:activity_id]}",
+          event_type: EventType::COMPENSATION_EXECUTED,
+          event_data: {
+            compensation_id: compensation_id,
+            activity_id: comp[:activity_id],
+            activity_name: comp[:compensation_name]
+          }
+        )
+      end
     rescue StandardError => e
-      # Record failed compensation but continue with others
+      # Record failed compensation but continue with others (outside transaction)
       ctx.storage.append_history(
         instance_id: ctx.instance_id,
         activity_id: "compensation:#{compensation_id || comp[:activity_id]}",
@@ -320,23 +323,28 @@ module Shikibu
           # Call hooks
           ctx.hooks&.on_activity_start&.call(ctx.instance_id, activity_id, name, attempt)
 
-          result = block.call
+          # Execute activity and record result atomically in a transaction
+          result = ctx.storage.transaction do
+            res = block.call
 
-          # Record successful result
-          ctx.storage.append_history(
-            instance_id: ctx.instance_id,
-            activity_id: activity_id,
-            event_type: EventType::ACTIVITY_COMPLETED,
-            event_data: { result: result }
-          )
+            # Record successful result (atomic with activity execution)
+            ctx.storage.append_history(
+              instance_id: ctx.instance_id,
+              activity_id: activity_id,
+              event_type: EventType::ACTIVITY_COMPLETED,
+              event_data: { result: res }
+            )
 
-          # Cache for replay
+            res
+          end
+
+          # Cache for replay (outside transaction)
           ctx.cache_result(activity_id, {
                              event_type: EventType::ACTIVITY_COMPLETED,
                              result: result
                            })
 
-          # Call hooks
+          # Call hooks (outside transaction)
           ctx.hooks&.on_activity_complete&.call(ctx.instance_id, activity_id, name, result, false)
 
           return result
