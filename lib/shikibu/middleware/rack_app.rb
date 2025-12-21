@@ -69,20 +69,18 @@ module Shikibu
 
         # Route event to workflow
         event_type = event[:type]
-        instance_id = event[:shikibuinstanceid]
+        target_instance_id = event[:shikibuinstanceid]
 
-        if instance_id
-          # Deliver to specific instance
-          Shikibu.app.storage.publish_message(
-            channel: "direct:#{instance_id}",
-            data: event[:data],
-            metadata: event
-          )
-        else
-          # Broadcast to event type channel
-          Shikibu.app.send_event(event_type, event[:data], metadata: event)
+        # Send event to waiting workflows (Point-to-Point or Broadcast)
+        Shikibu.app.send_event(
+          event_type,
+          event[:data],
+          metadata: event,
+          target_instance_id: target_instance_id
+        )
 
-          # Check if there's a workflow registered for this event type
+        # Check if there's a workflow registered for this event type (only for broadcast)
+        unless target_instance_id
           workflow_class = find_event_handler(event_type)
           Shikibu.run(workflow_class, **(event[:data] || {})) if workflow_class
         end

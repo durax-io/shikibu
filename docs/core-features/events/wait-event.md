@@ -160,6 +160,58 @@ Shikibu.send_event('payment.confirmed', { amount: 99.99 })
 Shikibu.send_event('order.shipped', { tracking: 'XYZ' })
 ```
 
+### Targeted Event Delivery (shikibuinstanceid)
+
+To send an event to a **specific workflow instance**, use the `target_instance_id` parameter:
+
+```ruby
+# Send event to a specific instance only (Point-to-Point)
+Shikibu.send_event(
+  'payment.confirmed',
+  { order_id: 'ORD-123', amount: 99.99 },
+  target_instance_id: 'workflow-instance-uuid'
+)
+```
+
+From external systems via CloudEvents, use the `shikibuinstanceid` extension attribute:
+
+```bash
+# Binary format (HTTP headers)
+curl -X POST http://localhost:9292/events \
+  -H 'Content-Type: application/json' \
+  -H 'Ce-Type: payment.confirmed' \
+  -H 'Ce-Source: payment-service' \
+  -H 'Ce-Id: evt-123' \
+  -H 'Ce-Specversion: 1.0' \
+  -H 'Ce-Shikibuinstanceid: workflow-instance-uuid' \
+  -d '{"order_id": "ORD-123", "amount": 99.99}'
+
+# Structured format (JSON body)
+curl -X POST http://localhost:9292/events \
+  -H 'Content-Type: application/cloudevents+json' \
+  -d '{
+    "specversion": "1.0",
+    "type": "payment.confirmed",
+    "source": "payment-service",
+    "id": "evt-123",
+    "shikibuinstanceid": "workflow-instance-uuid",
+    "data": {"order_id": "ORD-123", "amount": 99.99}
+  }'
+```
+
+**Use cases:**
+- Request-response patterns from external systems
+- Correlating events with specific workflow instances
+- Point-to-point messaging from external services
+
+**Comparison:**
+
+| Pattern | Method | Use Case |
+|---------|--------|----------|
+| Broadcast | `send_event(type, data)` | All waiting workflows receive event |
+| Point-to-Point | `send_event(type, data, target_instance_id: id)` | Specific instance only |
+| CloudEvents | `Ce-Shikibuinstanceid` header | External systems targeting specific instance |
+
 ## Multiple Waits
 
 Chain multiple waits:

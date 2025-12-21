@@ -158,22 +158,52 @@ module Shikibu
         now = Time.now
         expires_at = now + timeout
 
-        affected = @db[:workflow_instances]
-                   .where(instance_id: instance_id)
-                   .where(
-                     Sequel.|(
-                       { locked_by: nil },
-                       Sequel.lit('lock_expires_at < ?', now)
-                     )
-                   )
-                   .update(
-                     locked_by: worker_id,
-                     locked_at: now,
-                     lock_expires_at: expires_at,
-                     lock_timeout_seconds: timeout
-                   )
+        if supports_skip_locked?
+          # PostgreSQL/MySQL: Use SELECT FOR UPDATE SKIP LOCKED
+          # This prevents blocking when another worker holds the lock
+          @db.transaction do
+            row = @db[:workflow_instances]
+                  .where(instance_id: instance_id)
+                  .for_update
+                  .skip_locked
+                  .first
 
-        affected.positive?
+            # Row is locked by another transaction, skip
+            return false unless row
+
+            # Check if lock is available (not locked or expired)
+            return false if row[:locked_by] && row[:lock_expires_at] && row[:lock_expires_at] > now
+
+            @db[:workflow_instances]
+              .where(instance_id: instance_id)
+              .update(
+                locked_by: worker_id,
+                locked_at: now,
+                lock_expires_at: expires_at,
+                lock_timeout_seconds: timeout
+              )
+
+            true
+          end
+        else
+          # SQLite: Use atomic UPDATE (table-level locking)
+          affected = @db[:workflow_instances]
+                     .where(instance_id: instance_id)
+                     .where(
+                       Sequel.|(
+                         { locked_by: nil },
+                         Sequel.lit('lock_expires_at < ?', now)
+                       )
+                     )
+                     .update(
+                       locked_by: worker_id,
+                       locked_at: now,
+                       lock_expires_at: expires_at,
+                       lock_timeout_seconds: timeout
+                     )
+
+          affected.positive?
+        end
       end
 
       def release_lock(instance_id, worker_id)
@@ -470,6 +500,67 @@ module Shikibu
         end
       end
 
+      # Deliver a channel message directly to a specific workflow instance
+      # Used for Point-to-Point delivery (e.g., shikibuinstanceid targeting)
+      # @param instance_id [String] Target workflow instance ID
+      # @param channel [String] Channel name (event type)
+      # @param message_id [String] Message ID
+      # @param data [Object] Message data
+      # @param metadata [Hash] Message metadata
+      # @param worker_id [String] Worker ID for locking
+      # @return [Hash, nil] Delivery result or nil if delivery failed
+      def deliver_channel_message(instance_id:, channel:, message_id:, data:, metadata:, worker_id:)
+        # Try to acquire lock on the workflow instance
+        return nil unless try_acquire_lock(instance_id, worker_id)
+
+        begin
+          result = @db.transaction do
+            # Find waiting subscription for this channel
+            sub = @db[:channel_subscriptions]
+                  .where(instance_id: instance_id, channel: channel)
+                  .where { Sequel.~(activity_id: nil) }
+                  .first
+
+            # No waiting subscription found
+            next nil unless sub
+
+            activity_id = sub[:activity_id]
+
+            # Record message received in history (for deterministic replay)
+            append_history(
+              instance_id: instance_id,
+              activity_id: activity_id,
+              event_type: EventType::CHANNEL_MESSAGE_RECEIVED,
+              event_data: {
+                channel: channel,
+                message_id: message_id,
+                data: data,
+                metadata: metadata,
+                published_at: Time.now.iso8601
+              }
+            )
+
+            # Clear activity_id from subscription (no longer waiting)
+            @db[:channel_subscriptions]
+              .where(instance_id: instance_id, channel: channel)
+              .update(activity_id: nil, timeout_at: nil)
+
+            # Update workflow instance status to running
+            update_instance_status(instance_id, Status::RUNNING)
+
+            { instance_id: instance_id, activity_id: activity_id }
+          end
+
+          # Send NOTIFY for workflow resumable (outside transaction for PostgreSQL)
+          send_notify(Notify::Channel::WORKFLOW_RESUMABLE, { wf_id: instance_id }) if result
+
+          result
+        ensure
+          # Always release the lock
+          release_lock(instance_id, worker_id)
+        end
+      end
+
       # ============================================
       # Outbox
       # ============================================
@@ -502,11 +593,36 @@ module Shikibu
       end
 
       def get_pending_outbox_events(limit: 100)
-        @db[:outbox_events]
-          .where(status: [OutboxStatus::PENDING, OutboxStatus::FAILED])
-          .order(:created_at)
-          .limit(limit)
-          .map { |row| deserialize_outbox_event(row) }
+        if supports_skip_locked?
+          # PostgreSQL/MySQL: Use SELECT FOR UPDATE SKIP LOCKED
+          # This allows multiple workers to fetch different events without blocking
+          @db.transaction do
+            rows = @db[:outbox_events]
+                   .where(status: [OutboxStatus::PENDING, OutboxStatus::FAILED])
+                   .order(:created_at)
+                   .limit(limit)
+                   .for_update
+                   .skip_locked
+                   .all
+
+            return [] if rows.empty?
+
+            # Mark as processing to prevent duplicate fetches
+            event_ids = rows.map { |r| r[:event_id] }
+            @db[:outbox_events]
+              .where(event_id: event_ids)
+              .update(status: OutboxStatus::PROCESSING)
+
+            rows.map { |row| deserialize_outbox_event(row) }
+          end
+        else
+          # SQLite: Simple query (table-level locking)
+          @db[:outbox_events]
+            .where(status: [OutboxStatus::PENDING, OutboxStatus::FAILED])
+            .order(:created_at)
+            .limit(limit)
+            .map { |row| deserialize_outbox_event(row) }
+        end
       end
 
       def mark_outbox_published(event_id)
@@ -649,6 +765,10 @@ module Shikibu
 
       def mysql?
         @db.database_type == :mysql
+      end
+
+      def supports_skip_locked?
+        %i[postgres mysql].include?(@db.database_type)
       end
 
       def serialize_json(data)

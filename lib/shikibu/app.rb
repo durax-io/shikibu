@@ -206,12 +206,35 @@ module Shikibu
     # @param event_type [String] Event type (channel name)
     # @param data [Object] Event data
     # @param metadata [Hash, nil] Optional metadata
-    def send_event(event_type, data, metadata: nil)
-      @storage.publish_message(
+    # @param target_instance_id [String, nil] If set, deliver only to this specific instance (Point-to-Point)
+    def send_event(event_type, data, metadata: nil, target_instance_id: nil)
+      full_metadata = (metadata || {}).merge(
+        source_service: @service_name,
+        published_at: Time.now.iso8601
+      )
+
+      # Publish message to channel for persistence
+      message_id = @storage.publish_message(
         channel: event_type,
         data: data,
-        metadata: metadata
+        metadata: full_metadata
       )
+
+      # Deliver to subscribers
+      if target_instance_id
+        # Point-to-Point: deliver only to specific instance
+        @storage.deliver_channel_message(
+          instance_id: target_instance_id,
+          channel: event_type,
+          message_id: message_id,
+          data: data,
+          metadata: full_metadata,
+          worker_id: @worker_id
+        )
+      else
+        # Broadcast: wake all waiting subscribers (Worker will handle delivery)
+        @notify_listener&.notify(Notify::Channel::CHANNEL_MESSAGE, { channel: event_type })
+      end
 
       # Call hook
       hooks&.on_event_sent&.call(event_type, @service_name, data)
