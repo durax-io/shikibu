@@ -8,8 +8,7 @@ module Shikibu
     STALE_LOCK_INTERVAL = 60
     MESSAGE_CHECK_INTERVAL = 5
 
-    attr_reader :app, :storage, :worker_id
-    attr_reader :resume_wake_event, :message_wake_event
+    attr_reader :app, :storage, :worker_id, :resume_wake_event, :message_wake_event
 
     def initialize(app)
       @app = app
@@ -135,7 +134,8 @@ module Shikibu
     end
 
     def stop_leader_tasks
-      @leader_tasks.each { |t| t.kill rescue nil }
+      @is_leader = false # Signal threads to stop (they check @running && @is_leader)
+      @leader_tasks.each { |t| t.join(2) } # Wait up to 2 seconds for graceful shutdown
       @leader_tasks.clear
     end
 
@@ -170,8 +170,8 @@ module Shikibu
 
             # Force release and mark for resumption
             storage.db[:workflow_instances]
-              .where(instance_id: wf[:instance_id])
-              .update(locked_by: nil, locked_at: nil, lock_expires_at: nil)
+                   .where(instance_id: wf[:instance_id])
+                   .update(locked_by: nil, locked_at: nil, lock_expires_at: nil)
           end
 
           interruptible_sleep(STALE_LOCK_INTERVAL)
@@ -257,10 +257,10 @@ module Shikibu
     def process_pending_messages
       # Find channels with waiting subscriptions
       waiting = storage.db[:channel_subscriptions]
-        .where { Sequel.~(activity_id: nil) }
-        .select(:channel, :instance_id, :mode, :activity_id)
-        .limit(100)
-        .all
+                       .where { Sequel.~(activity_id: nil) }
+                       .select(:channel, :instance_id, :mode, :activity_id, :cursor_message_id)
+                       .limit(100)
+                       .all
 
       delivered_count = 0
 
@@ -270,7 +270,8 @@ module Shikibu
         message = storage.get_next_message(
           channel: sub[:channel],
           mode: sub[:mode],
-          instance_id: sub[:instance_id]
+          instance_id: sub[:instance_id],
+          cursor_id: sub[:cursor_message_id]
         )
 
         next unless message
@@ -288,8 +289,9 @@ module Shikibu
       mode = sub[:mode]
 
       # For competing mode, try to claim
-      if mode == ChannelMode::COMPETING
-        return unless storage.claim_message(message_id: message[:message_id], instance_id: instance_id)
+      if (mode == ChannelMode::COMPETING) && !storage.claim_message(message_id: message[:message_id],
+                                                                    instance_id: instance_id)
+        return
       end
 
       # Record message received in history
@@ -307,8 +309,8 @@ module Shikibu
 
       # Clear activity_id from subscription (no longer waiting)
       storage.db[:channel_subscriptions]
-        .where(instance_id: instance_id, channel: sub[:channel])
-        .update(activity_id: nil, timeout_at: nil)
+             .where(instance_id: instance_id, channel: sub[:channel])
+             .update(activity_id: nil, timeout_at: nil)
 
       # Update status to running for resumption
       storage.update_instance_status(instance_id, Status::RUNNING)
@@ -326,9 +328,7 @@ module Shikibu
 
     def interruptible_sleep(seconds)
       deadline = Time.now + seconds
-      while @running && Time.now < deadline
-        sleep([0.5, deadline - Time.now].min)
-      end
+      sleep([0.5, deadline - Time.now].min) while @running && Time.now < deadline
     end
 
     def log_error(context, error)

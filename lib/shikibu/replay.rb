@@ -114,7 +114,7 @@ module Shikibu
       rescue RecurSignal => e
         handle_recur(instance_id, workflow_class, e)
         nil
-      rescue WorkflowCancelledError => e
+      rescue WorkflowCancelledError
         storage.update_instance_status(instance_id, Status::CANCELLED)
         hooks&.on_workflow_cancelled&.call(instance_id, workflow_class.workflow_name)
         raise
@@ -211,29 +211,27 @@ module Shikibu
       compensations = storage.get_compensations(instance_id)
 
       compensations.each do |comp|
-        begin
-          # Look up compensation handler
-          # In real implementation, this would call the registered compensation
-          # For now, we just record that it was executed
+        # Look up compensation handler
+        # In real implementation, this would call the registered compensation
+        # For now, we just record that it was executed
 
-          storage.append_history(
-            instance_id: instance_id,
-            activity_id: "compensation:#{comp[:activity_id]}",
-            event_type: EventType::COMPENSATION_EXECUTED,
-            event_data: { activity_name: comp[:activity_name], args: comp[:args] }
-          )
-        rescue StandardError => e
-          storage.append_history(
-            instance_id: instance_id,
-            activity_id: "compensation:#{comp[:activity_id]}",
-            event_type: EventType::COMPENSATION_FAILED,
-            event_data: {
-              activity_name: comp[:activity_name],
-              error_type: e.class.name,
-              error_message: e.message
-            }
-          )
-        end
+        storage.append_history(
+          instance_id: instance_id,
+          activity_id: "compensation:#{comp[:activity_id]}",
+          event_type: EventType::COMPENSATION_EXECUTED,
+          event_data: { activity_name: comp[:activity_name], args: comp[:args] }
+        )
+      rescue StandardError => e
+        storage.append_history(
+          instance_id: instance_id,
+          activity_id: "compensation:#{comp[:activity_id]}",
+          event_type: EventType::COMPENSATION_FAILED,
+          event_data: {
+            activity_name: comp[:activity_name],
+            error_type: e.class.name,
+            error_message: e.message
+          }
+        )
       end
 
       storage.clear_compensations(instance_id)

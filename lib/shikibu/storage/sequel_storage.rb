@@ -159,19 +159,19 @@ module Shikibu
         expires_at = now + timeout
 
         affected = @db[:workflow_instances]
-          .where(instance_id: instance_id)
-          .where(
-            Sequel.|(
-              { locked_by: nil },
-              Sequel.lit('lock_expires_at < ?', now)
-            )
-          )
-          .update(
-            locked_by: worker_id,
-            locked_at: now,
-            lock_expires_at: expires_at,
-            lock_timeout_seconds: timeout
-          )
+                   .where(instance_id: instance_id)
+                   .where(
+                     Sequel.|(
+                       { locked_by: nil },
+                       Sequel.lit('lock_expires_at < ?', now)
+                     )
+                   )
+                   .update(
+                     locked_by: worker_id,
+                     locked_at: now,
+                     lock_expires_at: expires_at,
+                     lock_timeout_seconds: timeout
+                   )
 
         affected.positive?
       end
@@ -192,24 +192,24 @@ module Shikibu
         expires_at = now + timeout
 
         affected = @db[:workflow_instances]
-          .where(instance_id: instance_id, locked_by: worker_id)
-          .update(
-            locked_at: now,
-            lock_expires_at: expires_at
-          )
+                   .where(instance_id: instance_id, locked_by: worker_id)
+                   .update(
+                     locked_at: now,
+                     lock_expires_at: expires_at
+                   )
 
         affected.positive?
       end
 
       def lock_held_by?(instance_id, worker_id)
         row = @db[:workflow_instances]
-          .where(instance_id: instance_id)
-          .select(:locked_by, :lock_expires_at)
-          .first
+              .where(instance_id: instance_id)
+              .select(:locked_by, :lock_expires_at)
+              .first
 
         return false unless row
         return false if row[:locked_by] != worker_id
-        return false if row[:lock_expires_at] && Time.parse(row[:lock_expires_at]) < Time.now
+        return false if row[:lock_expires_at] && row[:lock_expires_at] < Time.now
 
         true
       end
@@ -427,9 +427,9 @@ module Shikibu
       # @return [String, nil] The mode or nil if no subscriptions exist
       def get_channel_mode(channel)
         row = @db[:channel_subscriptions]
-          .where(channel: channel)
-          .select(:mode)
-          .first
+              .where(channel: channel)
+              .select(:mode)
+              .first
         row&.dig(:mode)
       end
 
@@ -467,8 +467,6 @@ module Shikibu
           get_next_competing_message(channel, instance_id)
         when ChannelMode::BROADCAST
           get_next_broadcast_message(channel, instance_id, cursor_id)
-        else
-          nil
         end
       end
 
@@ -553,13 +551,13 @@ module Shikibu
 
         # Try to take over expired lock
         affected = @db[:system_locks]
-          .where(lock_name: lock_name)
-          .where { lock_expires_at < now }
-          .update(
-            locked_by: worker_id,
-            locked_at: now,
-            lock_expires_at: expires_at
-          )
+                   .where(lock_name: lock_name)
+                   .where { lock_expires_at < now }
+                   .update(
+                     locked_by: worker_id,
+                     locked_at: now,
+                     lock_expires_at: expires_at
+                   )
 
         affected.positive?
       end
@@ -575,11 +573,11 @@ module Shikibu
         expires_at = now + timeout
 
         affected = @db[:system_locks]
-          .where(lock_name: lock_name, locked_by: worker_id)
-          .update(
-            locked_at: now,
-            lock_expires_at: expires_at
-          )
+                   .where(lock_name: lock_name, locked_by: worker_id)
+                   .update(
+                     locked_at: now,
+                     lock_expires_at: expires_at
+                   )
 
         affected.positive?
       end
@@ -694,7 +692,7 @@ module Shikibu
         }
       end
 
-      def get_next_competing_message(channel, instance_id)
+      def get_next_competing_message(channel, _instance_id)
         # Find unclaimed message
         @db[:channel_messages]
           .left_join(:channel_message_claims, message_id: :message_id)
@@ -705,7 +703,7 @@ module Shikibu
           .first
       end
 
-      def get_next_broadcast_message(channel, instance_id, cursor_id)
+      def get_next_broadcast_message(channel, _instance_id, cursor_id)
         query = @db[:channel_messages].where(channel: channel)
         query = query.where { id > cursor_id } if cursor_id
         query.order(:id).first

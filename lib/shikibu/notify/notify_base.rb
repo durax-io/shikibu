@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 module Shikibu
+  # PostgreSQL LISTEN/NOTIFY support for event-driven notifications.
   module Notify
     # Notification channel constants (shared with Python/Go frameworks)
     module Channel

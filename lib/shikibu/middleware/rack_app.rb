@@ -84,9 +84,7 @@ module Shikibu
 
           # Check if there's a workflow registered for this event type
           workflow_class = find_event_handler(event_type)
-          if workflow_class
-            Shikibu.run(workflow_class, **(event[:data] || {}))
-          end
+          Shikibu.run(workflow_class, **(event[:data] || {})) if workflow_class
         end
 
         accepted
@@ -155,10 +153,10 @@ module Shikibu
 
       def health_check
         json_response(200, {
-          status: 'ok',
-          service: 'shikibu',
-          running: Shikibu.app&.running? || false
-        })
+                        status: 'ok',
+                        service: 'shikibu',
+                        running: Shikibu.app&.running? || false
+                      })
       end
 
       def liveness_check

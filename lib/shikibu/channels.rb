@@ -248,8 +248,8 @@ module Shikibu
     # @return [Array<Subscription>]
     def subscriptions(ctx)
       subs = ctx.storage.db[:channel_subscriptions]
-        .where(instance_id: ctx.instance_id)
-        .all
+                .where(instance_id: ctx.instance_id)
+                .all
 
       subs.map do |row|
         Subscription.new(
@@ -264,9 +264,9 @@ module Shikibu
       private
 
       def validate_mode!(mode)
-        unless ChannelMode::ALL.include?(mode)
-          raise ArgumentError, "Invalid channel mode: #{mode}. Must be one of: #{ChannelMode::ALL.join(', ')}"
-        end
+        return if ChannelMode::ALL.include?(mode)
+
+        raise ArgumentError, "Invalid channel mode: #{mode}. Must be one of: #{ChannelMode::ALL.join(', ')}"
       end
 
       def try_receive_immediate(ctx, channel, mode)
@@ -294,17 +294,15 @@ module Shikibu
         end
 
         # Update cursor for broadcast mode
-        if mode == ChannelMode::BROADCAST
-          update_broadcast_cursor(ctx, channel, row[:id])
-        end
+        update_broadcast_cursor(ctx, channel, row[:id]) if mode == ChannelMode::BROADCAST
 
         build_message(row)
       end
 
       def update_broadcast_cursor(ctx, channel, message_id)
         ctx.storage.db[:channel_subscriptions]
-          .where(instance_id: ctx.instance_id, channel: channel)
-          .update(cursor_message_id: message_id)
+           .where(instance_id: ctx.instance_id, channel: channel)
+           .update(cursor_message_id: message_id)
       end
 
       def build_message(row)
@@ -353,9 +351,9 @@ module Shikibu
         )
 
         ctx.cache_result(activity_id, {
-          event_type: EventType::CHANNEL_MESSAGE_RECEIVED,
-          data: message.to_h
-        })
+                           event_type: EventType::CHANNEL_MESSAGE_RECEIVED,
+                           data: message.to_h
+                         })
       end
     end
   end

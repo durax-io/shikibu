@@ -5,6 +5,7 @@ require_relative 'shikibu/constants'
 require_relative 'shikibu/errors'
 require_relative 'shikibu/retry_policy'
 
+# CloudEvents-native Durable Execution framework for Ruby.
 module Shikibu
   class << self
     # Global app instance
@@ -116,6 +117,7 @@ require_relative 'shikibu/middleware/rack_app'
 
 # Optional integrations (autoload)
 module Shikibu
+  # Framework integrations (Sidekiq, ActiveJob).
   module Integrations
     autoload :ActiveJob, 'shikibu/integrations/active_job'
     autoload :Sidekiq, 'shikibu/integrations/sidekiq'

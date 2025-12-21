@@ -24,6 +24,7 @@ end
 # All subscribers receive the same message
 # ============================================
 
+# Publishes notifications to all subscribers via broadcast channel.
 class NotificationPublisher < Shikibu::Workflow
   workflow_name 'notification_publisher'
 
@@ -37,6 +38,7 @@ class NotificationPublisher < Shikibu::Workflow
   end
 end
 
+# Subscribes to and receives broadcast notifications.
 class NotificationSubscriber < Shikibu::Workflow
   workflow_name 'notification_subscriber'
 
@@ -64,6 +66,7 @@ end
 # Each message goes to exactly one consumer
 # ============================================
 
+# Creates tasks for competing consumers.
 class TaskProducer < Shikibu::Workflow
   workflow_name 'task_producer'
 
@@ -80,6 +83,7 @@ class TaskProducer < Shikibu::Workflow
   end
 end
 
+# Consumes tasks from the work queue.
 class TaskWorker < Shikibu::Workflow
   workflow_name 'task_worker'
 
@@ -112,6 +116,7 @@ end
 # Send message directly to specific workflow
 # ============================================
 
+# Parent workflow that receives direct messages from child.
 class ParentWorkflow < Shikibu::Workflow
   workflow_name 'parent_workflow'
 
@@ -137,6 +142,7 @@ class ParentWorkflow < Shikibu::Workflow
   end
 end
 
+# Child workflow that sends direct messages to parent.
 class ChildWorkflow < Shikibu::Workflow
   workflow_name 'child_workflow'
 

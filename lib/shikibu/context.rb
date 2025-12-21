@@ -105,9 +105,7 @@ module Shikibu
     # @return [Channels::Subscription]
     def subscribe(channel, mode: :broadcast)
       mode_str = mode.to_s
-      if mode_str == ChannelMode::DIRECT
-        @direct_subscriptions.add(channel)
-      end
+      @direct_subscriptions.add(channel) if mode_str == ChannelMode::DIRECT
 
       Channels.subscribe(self, channel, mode: mode)
     end
@@ -150,9 +148,7 @@ module Shikibu
       timer_id ||= generate_activity_id('timer')
 
       # Check if already expired in history
-      if replaying? && has_cached_result?(timer_id)
-        return get_cached_result(timer_id)
-      end
+      return get_cached_result(timer_id) if replaying? && has_cached_result?(timer_id)
 
       # Register timer and suspend
       raise WaitForTimerSignal.new(

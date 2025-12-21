@@ -2,6 +2,7 @@
 
 require 'pg'
 require 'json'
+require 'concurrent'
 require_relative 'notify_base'
 
 module Shikibu
@@ -31,6 +32,12 @@ module Shikibu
         @listen_thread = nil
         @mutex = Mutex.new
         @reconnect_count = 0
+        @executor = Concurrent::ThreadPoolExecutor.new(
+          min_threads: 1,
+          max_threads: 4,
+          max_queue: 100,
+          fallback_policy: :discard
+        )
       end
 
       # Start the notification listener
@@ -48,6 +55,8 @@ module Shikibu
       # Closes connection and stops the listener thread
       def stop
         @running = false
+        @executor.shutdown
+        @executor.wait_for_termination(5)
         @listen_thread&.join(5)
         @listen_thread = nil
         close_connection
@@ -168,7 +177,7 @@ module Shikibu
         return unless callbacks
 
         callbacks.each do |callback|
-          Thread.new do
+          @executor.post do
             callback.call(payload)
           rescue StandardError => e
             log_error("Error in notification callback for #{channel}: #{e.message}")

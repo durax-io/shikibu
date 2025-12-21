@@ -19,6 +19,7 @@ module InventoryService
   end
 end
 
+# Mock payment service for demonstration.
 module PaymentService
   def self.charge(order_id, amount)
     puts "  [Payment] Charging #{amount} for order #{order_id}"
@@ -33,6 +34,7 @@ module PaymentService
   end
 end
 
+# Mock shipping service for demonstration.
 module ShippingService
   def self.schedule(order_id, address)
     puts "  [Shipping] Scheduling delivery for order #{order_id} to #{address}"

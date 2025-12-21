@@ -234,9 +234,9 @@ module Shikibu
 
           # Cache for replay
           ctx.cache_result(activity_id, {
-            event_type: EventType::ACTIVITY_COMPLETED,
-            result: result
-          })
+                             event_type: EventType::ACTIVITY_COMPLETED,
+                             result: result
+                           })
 
           # Call hooks
           ctx.hooks&.on_activity_complete&.call(ctx.instance_id, activity_id, name, result, false)
@@ -261,10 +261,10 @@ module Shikibu
 
             # Cache for replay
             ctx.cache_result(activity_id, {
-              event_type: EventType::ACTIVITY_FAILED,
-              error_type: e.class.name,
-              error_message: e.message
-            })
+                               event_type: EventType::ACTIVITY_FAILED,
+                               error_type: e.class.name,
+                               error_message: e.message
+                             })
 
             # Call hooks
             ctx.hooks&.on_activity_failed&.call(ctx.instance_id, activity_id, name, e, attempt)

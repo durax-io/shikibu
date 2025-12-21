@@ -31,9 +31,7 @@ module Shikibu
         loop do
           attempts += 1
 
-          if storage.try_acquire_lock(instance_id, worker_id, timeout: timeout)
-            return true
-          end
+          return true if storage.try_acquire_lock(instance_id, worker_id, timeout: timeout)
 
           return false if attempts >= max_attempts
 
@@ -50,9 +48,9 @@ module Shikibu
       # @param worker_id [String] Worker ID
       # @raise [LockNotAcquiredError] If lock is not held
       def ensure_lock_held!(storage, instance_id, worker_id)
-        unless storage.lock_held_by?(instance_id, worker_id)
-          raise LockNotAcquiredError, instance_id
-        end
+        return if storage.lock_held_by?(instance_id, worker_id)
+
+        raise LockNotAcquiredError, instance_id
       end
 
       # Refresh a lock to extend its timeout
