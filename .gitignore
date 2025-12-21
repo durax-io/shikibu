@@ -9,7 +9,6 @@
 *.gem
 *.rbc
 .byebug_history
-Gemfile.lock
 .rspec_status
 *.db
 *.sqlite3
