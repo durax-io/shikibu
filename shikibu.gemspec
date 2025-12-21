@@ -5,13 +5,12 @@ require_relative 'lib/shikibu/version'
 Gem::Specification.new do |spec|
   spec.name = 'shikibu'
   spec.version = Shikibu::VERSION
-  spec.authors = ['i2y']
-  spec.email = ['i2y@example.com']
+  spec.authors = ['Yasushi Itoh']
 
   spec.summary = 'CloudEvents-native Durable Execution framework for Ruby'
   spec.description = 'Shikibu is a Ruby port of Edda, providing deterministic replay, ' \
                      'saga pattern, and channel-based messaging for durable workflows.'
-  spec.homepage = 'https://github.com/i2y/shikibu'
+  spec.homepage = 'https://github.com/durax-io/shikibu'
   spec.license = 'MIT'
   spec.required_ruby_version = '>= 3.3.0'
 

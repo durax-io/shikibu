@@ -4,10 +4,10 @@
 
 > Lightweight durable execution framework for Ruby - no separate server required
 
-[![CI](https://github.com/i2y/shikibu/actions/workflows/ci.yml/badge.svg)](https://github.com/i2y/shikibu/actions/workflows/ci.yml)
+[![CI](https://github.com/durax-io/shikibu/actions/workflows/ci.yml/badge.svg)](https://github.com/durax-io/shikibu/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ruby 3.3+](https://img.shields.io/badge/ruby-3.3+-CC342D.svg)](https://www.ruby-lang.org/)
-[![GitHub](https://img.shields.io/badge/github-shikibu-blue.svg)](https://github.com/i2y/shikibu)
+[![GitHub](https://img.shields.io/badge/github-shikibu-blue.svg)](https://github.com/durax-io/shikibu)
 
 ## Overview
 
@@ -463,8 +463,8 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 ## Support
 
-- GitHub Issues: https://github.com/i2y/shikibu/issues
-- Documentation: https://github.com/i2y/shikibu#readme
+- GitHub Issues: https://github.com/durax-io/shikibu/issues
+- Documentation: https://github.com/durax-io/shikibu#readme
 
 ## Related Projects
 

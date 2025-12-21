@@ -9,10 +9,10 @@ extra_css = ["stylesheets/murasaki-theme.css"]
 site_name = "Shikibu Documentation"
 site_description = "CloudEvents-native Durable Execution framework for Ruby"
 site_author = "Yasushi Itoh"
-site_url = "https://i2y.github.io/shikibu/"
+site_url = "https://durax-io.github.io/shikibu/"
 
-repo_url = "https://github.com/i2y/shikibu"
-repo_name = "i2y/shikibu"
+repo_url = "https://github.com/durax-io/shikibu"
+repo_name = "durax-io/shikibu"
 
 copyright = """
 Copyright &copy; 2025 Yasushi Itoh
@@ -101,4 +101,4 @@ repo = "fontawesome/brands/github"
 # ----------------------------------------------------------------------------
 [[project.extra.social]]
 icon = "fontawesome/brands/github"
-link = "https://github.com/i2y/shikibu"
+link = "https://github.com/durax-io/shikibu"

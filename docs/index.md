@@ -212,9 +212,9 @@ All three can share the same database, with each framework processing only its o
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](https://github.com/i2y/shikibu/blob/main/LICENSE) file for details.
+This project is licensed under the MIT License - see the [LICENSE](https://github.com/durax-io/shikibu/blob/main/LICENSE) file for details.
 
 ## Support
 
-- **GitHub Issues**: [https://github.com/i2y/shikibu/issues](https://github.com/i2y/shikibu/issues)
-- **GitHub Repository**: [https://github.com/i2y/shikibu](https://github.com/i2y/shikibu)
+- **GitHub Issues**: [https://github.com/durax-io/shikibu/issues](https://github.com/durax-io/shikibu/issues)
+- **GitHub Repository**: [https://github.com/durax-io/shikibu](https://github.com/durax-io/shikibu)
