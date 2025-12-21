@@ -21,6 +21,10 @@ RSpec.configure do |config|
 
   config.order = :random
   Kernel.srand config.seed
+
+  # Exclude integration tests by default (require Docker)
+  # Run with: bundle exec rspec --tag integration
+  config.filter_run_excluding :integration unless ENV['RUN_INTEGRATION_TESTS']
 end
 
 # Test database helper
