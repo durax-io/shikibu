@@ -97,33 +97,20 @@ module Shikibu
   end
 end
 
-# Autoloads for lazy loading
+# Core requires (needed before App is loaded)
+require_relative 'shikibu/locking'
+require_relative 'shikibu/context'
+require_relative 'shikibu/workflow'
+require_relative 'shikibu/activity'
+require_relative 'shikibu/storage/migrations'
+require_relative 'shikibu/storage/sequel_storage'
+require_relative 'shikibu/replay'
+require_relative 'shikibu/worker'
+require_relative 'shikibu/app'
+require_relative 'shikibu/middleware/rack_app'
+
+# Optional integrations (autoload)
 module Shikibu
-  autoload :App, 'shikibu/app'
-  autoload :Workflow, 'shikibu/workflow'
-  autoload :Activity, 'shikibu/activity'
-  autoload :WorkflowContext, 'shikibu/context'
-  autoload :ReplayEngine, 'shikibu/replay'
-  autoload :Worker, 'shikibu/worker'
-
-  # Storage
-  module Storage
-    autoload :SequelStorage, 'shikibu/storage/sequel_storage'
-    autoload :Migrations, 'shikibu/storage/migrations'
-  end
-
-  # Outbox
-  module Outbox
-    autoload :Relayer, 'shikibu/outbox/relayer'
-    autoload :Transactional, 'shikibu/outbox/transactional'
-  end
-
-  # Middleware
-  module Middleware
-    autoload :RackApp, 'shikibu/middleware/rack_app'
-  end
-
-  # Integrations
   module Integrations
     autoload :ActiveJob, 'shikibu/integrations/active_job'
     autoload :Sidekiq, 'shikibu/integrations/sidekiq'
