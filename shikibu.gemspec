@@ -25,17 +25,17 @@ Gem::Specification.new do |spec|
   spec.require_paths = ['lib']
 
   # Runtime dependencies
+  spec.add_dependency 'concurrent-ruby', '~> 1.3'
+  spec.add_dependency 'connection_pool', '~> 2.4'
+  spec.add_dependency 'rack', '~> 3.1'
   spec.add_dependency 'sequel', '~> 5.0'
   spec.add_dependency 'sqlite3', '~> 2.0'
-  spec.add_dependency 'connection_pool', '~> 2.4'
-  spec.add_dependency 'concurrent-ruby', '~> 1.3'
-  spec.add_dependency 'rack', '~> 3.1'
 
   # Development dependencies
-  spec.add_development_dependency 'pg', '~> 1.5'
   spec.add_development_dependency 'mysql2', '~> 0.5'
+  spec.add_development_dependency 'pg', '~> 1.5'
+  spec.add_development_dependency 'rake', '~> 13.0'
   spec.add_development_dependency 'rspec', '~> 3.13'
   spec.add_development_dependency 'rubocop', '~> 1.68'
-  spec.add_development_dependency 'rake', '~> 13.0'
   spec.add_development_dependency 'testcontainers', '~> 0.1'
 end
