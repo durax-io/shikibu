@@ -1,0 +1,294 @@
+# Workflows & Activities
+
+This guide covers the core building blocks of Shikibu: workflows and activities.
+
+## Defining Workflows
+
+Create a workflow by inheriting from `Shikibu::Workflow`:
+
+```ruby
+class OrderWorkflow < Shikibu::Workflow
+  # Set a unique workflow name (used for identification)
+  workflow_name 'order_workflow'
+
+  # Optional: enable event handling
+  event_handler true
+
+  # Optional: custom lock timeout (default: 300 seconds)
+  lock_timeout 600
+
+  def execute(order_id:, amount:)
+    # Workflow logic here
+  end
+end
+```
+
+### Class Methods
+
+| Method | Description |
+|--------|-------------|
+| `workflow_name(name)` | Set the workflow identifier |
+| `event_handler(bool)` | Enable CloudEvents handling |
+| `lock_timeout(seconds)` | Set lock timeout (default: 300s) |
+| `run(**input)` | Start workflow using global app |
+| `start(app, **input)` | Start workflow with specific app |
+
+## Defining Activities
+
+Activities are defined inline using the `activity` method:
+
+```ruby
+def execute(order_id:, amount:)
+  result = activity :process_payment do
+    # Activity logic - this block is tracked
+    PaymentService.charge(order_id, amount)
+  end
+
+  result
+end
+```
+
+### Activity Naming
+
+Activity IDs are generated from the name and execution order:
+
+```ruby
+activity :fetch_data do ... end   # ID: "fetch_data:1"
+activity :process do ... end      # ID: "process:1"
+activity :fetch_data do ... end   # ID: "fetch_data:2"
+```
+
+### Activity Results
+
+Activities can return any serializable value:
+
+```ruby
+# Return a hash
+result = activity :get_user do
+  { id: 1, name: 'Alice' }
+end
+
+# Return a string
+status = activity :check_status do
+  'active'
+end
+
+# Return an array
+items = activity :list_items do
+  [1, 2, 3]
+end
+```
+
+## Retry Policies
+
+Configure automatic retries for activities:
+
+```ruby
+policy = Shikibu::RetryPolicy.new(
+  max_attempts: 5,
+  initial_delay: 1.0,
+  max_delay: 60.0,
+  backoff_multiplier: 2.0,
+  retryable_exceptions: [Net::HTTPError, Timeout::Error]
+)
+
+result = activity :external_api, retry_policy: policy do
+  ExternalAPI.call
+end
+```
+
+### RetryPolicy Options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `max_attempts` | 3 | Maximum retry attempts |
+| `initial_delay` | 1.0 | Initial delay in seconds |
+| `max_delay` | 60.0 | Maximum delay between retries |
+| `backoff_multiplier` | 2.0 | Exponential backoff multiplier |
+| `max_elapsed_time` | nil | Maximum total time for retries |
+| `retryable_exceptions` | `[StandardError]` | Exceptions to retry |
+
+## Workflow Input and Output
+
+### Input
+
+Workflow input is passed as keyword arguments:
+
+```ruby
+class MyWorkflow < Shikibu::Workflow
+  workflow_name 'my_workflow'
+
+  def execute(user_id:, options: {})
+    # Access inputs directly
+    puts user_id
+    puts options[:notify]
+  end
+end
+
+# Start with input
+Shikibu.run(MyWorkflow, user_id: 123, options: { notify: true })
+```
+
+### Output
+
+The return value of `execute` becomes the workflow result:
+
+```ruby
+def execute(order_id:)
+  total = activity :calculate do
+    OrderService.calculate_total(order_id)
+  end
+
+  # This becomes the workflow result
+  {
+    order_id: order_id,
+    total: total,
+    completed_at: Time.now.iso8601
+  }
+end
+```
+
+Retrieve the result:
+
+```ruby
+result = Shikibu.result(instance_id)
+# => { order_id: '123', total: 99.99, completed_at: '2025-01-01T00:00:00Z' }
+```
+
+## Workflow Context
+
+Access runtime information via `ctx`:
+
+```ruby
+def execute(...)
+  # Current instance ID
+  puts ctx.instance_id
+
+  # Check if replaying
+  if ctx.replaying?
+    puts "This is a replay"
+  end
+
+  # Access storage directly
+  ctx.storage.get_workflow_status(ctx.instance_id)
+end
+```
+
+## Starting Workflows
+
+### Using Global API
+
+```ruby
+# Configure once
+Shikibu.configure do |config|
+  config.database_url = 'postgres://...'
+  config.service_name = 'my-service'
+end
+
+# Start workflows
+instance_id = Shikibu.run(OrderWorkflow, order_id: '123', amount: 99.99)
+
+# Or use class method
+instance_id = OrderWorkflow.run(order_id: '123', amount: 99.99)
+```
+
+### Using App Instance
+
+```ruby
+app = Shikibu::App.new(
+  database_url: 'postgres://...',
+  service_name: 'my-service'
+)
+
+instance_id = app.start_workflow(OrderWorkflow, order_id: '123', amount: 99.99)
+```
+
+### Custom Instance ID
+
+```ruby
+# Generate your own instance ID
+instance_id = app.start_workflow(
+  OrderWorkflow,
+  instance_id: "order-#{order_id}",  # Custom ID
+  order_id: order_id,
+  amount: 99.99
+)
+```
+
+## Workflow Status
+
+Check workflow status:
+
+```ruby
+status = Shikibu.status(instance_id)
+# => 'running', 'completed', 'failed', 'waiting_for_event', etc.
+```
+
+Status values:
+
+| Status | Description |
+|--------|-------------|
+| `running` | Currently executing |
+| `completed` | Successfully finished |
+| `failed` | Failed with error |
+| `waiting_for_event` | Waiting for external event |
+| `waiting_for_timer` | Waiting for timer |
+| `waiting_for_message` | Waiting for channel message |
+| `compensating` | Running compensations |
+| `cancelled` | Cancelled by user |
+
+## Best Practices
+
+### Keep Workflows Deterministic
+
+```ruby
+# Bad - non-deterministic
+def execute(...)
+  if Random.rand > 0.5  # Different on replay!
+    activity :a do ... end
+  end
+end
+
+# Good - put randomness in activity
+def execute(...)
+  should_run = activity :decide do
+    Random.rand > 0.5
+  end
+
+  if should_run
+    activity :a do ... end
+  end
+end
+```
+
+### Make Activities Idempotent
+
+```ruby
+# Good - idempotent with unique key
+def execute(order_id:)
+  activity :charge do
+    PaymentService.charge(
+      order_id,
+      idempotency_key: "order-#{order_id}"  # Safe to retry
+    )
+  end
+end
+```
+
+### Handle Timeouts Gracefully
+
+```ruby
+def execute(...)
+  event = wait_event('confirmation', timeout: 3600)
+
+  if event.nil?
+    # Handle timeout case
+    activity :handle_timeout do
+      NotificationService.send_timeout_alert
+    end
+    return { status: 'timeout' }
+  end
+
+  # Continue with event
+end
+```

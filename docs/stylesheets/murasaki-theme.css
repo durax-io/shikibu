@@ -1,0 +1,117 @@
+/* Murasaki (紫) Theme for Shikibu Documentation */
+/* Named after Murasaki Shikibu (紫式部), author of The Tale of Genji */
+/* Primary color: #895B8A - Traditional Japanese purple (murasaki) */
+
+:root,
+[data-md-color-scheme="default"] {
+  /* Primary colors - Murasaki Purple */
+  --md-primary-fg-color: #895B8A;
+  --md-primary-fg-color--light: #A67BA7;
+  --md-primary-fg-color--dark: #6B456C;
+
+  /* Accent colors */
+  --md-accent-fg-color: #895B8A;
+  --md-accent-fg-color--transparent: rgba(137, 91, 138, 0.1);
+
+  /* Code highlighting with purple theme */
+  --md-code-hl-keyword-color: #895B8A;
+  --md-code-hl-function-color: #6B456C;
+}
+
+/* Dark mode adjustments */
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #A67BA7;
+  --md-primary-fg-color--light: #C49BC5;
+  --md-primary-fg-color--dark: #895B8A;
+
+  --md-accent-fg-color: #A67BA7;
+  --md-accent-fg-color--transparent: rgba(166, 123, 167, 0.1);
+
+  /* Navigation sidebar - active item */
+  --md-typeset-a-color: #A67BA7;
+}
+
+/* Dark mode navigation active states */
+[data-md-color-scheme="slate"] .md-nav__link--active,
+[data-md-color-scheme="slate"] .md-nav__link:focus,
+[data-md-color-scheme="slate"] .md-nav__item--active > .md-nav__link {
+  color: #A67BA7;
+}
+
+[data-md-color-scheme="slate"] .md-nav__link--active::before {
+  background-color: #A67BA7;
+}
+
+/* TOC active state in dark mode */
+[data-md-color-scheme="slate"] .md-nav--secondary .md-nav__link--active {
+  color: #A67BA7;
+}
+
+/* Header styling */
+.md-header {
+  background-color: var(--md-primary-fg-color);
+}
+
+/* Navigation tabs */
+.md-tabs {
+  background-color: var(--md-primary-fg-color);
+}
+
+/* Primary buttons */
+.md-typeset .md-button--primary {
+  background-color: var(--md-primary-fg-color);
+  border-color: var(--md-primary-fg-color);
+}
+
+.md-typeset .md-button--primary:hover {
+  background-color: var(--md-primary-fg-color--dark);
+  border-color: var(--md-primary-fg-color--dark);
+}
+
+/* Links */
+.md-typeset a {
+  color: var(--md-primary-fg-color);
+}
+
+.md-typeset a:hover {
+  color: var(--md-primary-fg-color--dark);
+}
+
+/* Code blocks */
+.md-typeset code {
+  background-color: rgba(137, 91, 138, 0.05);
+}
+
+[data-md-color-scheme="slate"] .md-typeset code {
+  background-color: rgba(166, 123, 167, 0.1);
+}
+
+/* Admonitions with Murasaki theme */
+.md-typeset .admonition.tip,
+.md-typeset details.tip {
+  border-color: var(--md-primary-fg-color);
+}
+
+.md-typeset .tip > .admonition-title,
+.md-typeset .tip > summary {
+  background-color: rgba(137, 91, 138, 0.1);
+}
+
+.md-typeset .tip > .admonition-title::before,
+.md-typeset .tip > summary::before {
+  background-color: var(--md-primary-fg-color);
+}
+
+/* Search highlight */
+.md-search__input::placeholder {
+  color: rgba(255, 255, 255, 0.7);
+}
+
+/* Footer navigation */
+.md-footer {
+  background-color: rgba(137, 91, 138, 0.05);
+}
+
+[data-md-color-scheme="slate"] .md-footer {
+  background-color: rgba(166, 123, 167, 0.05);
+}

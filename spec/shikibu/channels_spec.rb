@@ -258,6 +258,69 @@ RSpec.describe Shikibu::Channels do
     end
   end
 
+  describe 'channel mode locking' do
+    let(:other_ctx) do
+      storage.create_instance(
+        instance_id: 'other-instance',
+        workflow_name: 'test_workflow',
+        source_hash: 'abc123',
+        owner_service: 'test-service',
+        input_data: {}
+      )
+      Shikibu::WorkflowContext.new(
+        instance_id: 'other-instance',
+        workflow_name: 'test_workflow',
+        worker_id: 'worker-2',
+        storage: storage
+      )
+    end
+
+    it 'allows same mode subscription on existing channel' do
+      described_class.subscribe(ctx, 'events', mode: :broadcast)
+
+      # Same mode should work
+      expect do
+        described_class.subscribe(other_ctx, 'events', mode: :broadcast)
+      end.not_to raise_error
+    end
+
+    it 'raises ChannelModeConflictError when subscribing with different mode' do
+      described_class.subscribe(ctx, 'events', mode: :broadcast)
+
+      expect do
+        described_class.subscribe(other_ctx, 'events', mode: :competing)
+      end.to raise_error(Shikibu::ChannelModeConflictError) do |error|
+        expect(error.channel).to eq('events')
+        expect(error.existing_mode).to eq('broadcast')
+        expect(error.requested_mode).to eq('competing')
+        expect(error.message).to include("Channel 'events' is already configured as 'broadcast' mode")
+      end
+    end
+
+    it 'raises error when subscribing competing after broadcast' do
+      described_class.subscribe(ctx, 'tasks', mode: :competing)
+
+      expect do
+        described_class.subscribe(other_ctx, 'tasks', mode: :broadcast)
+      end.to raise_error(Shikibu::ChannelModeConflictError)
+    end
+
+    it 'allows direct mode when channel is new' do
+      expect do
+        described_class.subscribe(ctx, 'replies', mode: :direct)
+      end.not_to raise_error
+    end
+
+    it 'allows resubscribing to same channel with same mode' do
+      described_class.subscribe(ctx, 'events', mode: :broadcast)
+
+      # Same instance, same mode should work
+      expect do
+        described_class.subscribe(ctx, 'events', mode: :broadcast)
+      end.not_to raise_error
+    end
+  end
+
   describe 'competing mode' do
     let(:consumer1_ctx) do
       storage.create_instance(

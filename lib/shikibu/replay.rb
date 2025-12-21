@@ -83,7 +83,7 @@ module Shikibu
         )
 
         # Call hooks
-        hooks&.on_workflow_start&.(instance_id, workflow_class.workflow_name, input)
+        hooks&.on_workflow_start&.call(instance_id, workflow_class.workflow_name, input)
 
         # Create and execute workflow
         workflow = workflow_class.allocate
@@ -102,7 +102,7 @@ module Shikibu
         cleanup_subscriptions(ctx)
 
         # Call hooks
-        hooks&.on_workflow_complete&.(instance_id, workflow_class.workflow_name, result)
+        hooks&.on_workflow_complete&.call(instance_id, workflow_class.workflow_name, result)
 
         result
       rescue WaitForTimerSignal => e
@@ -116,7 +116,7 @@ module Shikibu
         nil
       rescue WorkflowCancelledError => e
         storage.update_instance_status(instance_id, Status::CANCELLED)
-        hooks&.on_workflow_cancelled&.(instance_id, workflow_class.workflow_name)
+        hooks&.on_workflow_cancelled&.call(instance_id, workflow_class.workflow_name)
         raise
       rescue StandardError => e
         handle_failure(instance_id, workflow_class, e)
@@ -204,7 +204,7 @@ module Shikibu
       storage.update_instance_status(instance_id, Status::FAILED)
 
       # Call hooks
-      hooks&.on_workflow_failed&.(instance_id, workflow_class.workflow_name, error)
+      hooks&.on_workflow_failed&.call(instance_id, workflow_class.workflow_name, error)
     end
 
     def execute_compensations(instance_id)

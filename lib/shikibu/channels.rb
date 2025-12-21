@@ -90,6 +90,7 @@ module Shikibu
     # @param ctx [WorkflowContext] Workflow context
     # @param channel [String] Channel name
     # @param mode [Symbol, String] Subscription mode (:broadcast, :competing, :direct)
+    # @raise [ChannelModeConflictError] If channel is already configured with a different mode
     def subscribe(ctx, channel, mode: :broadcast)
       mode_str = mode.to_s
       validate_mode!(mode_str)
@@ -101,10 +102,19 @@ module Shikibu
                          channel
                        end
 
+      # Determine actual mode (direct maps to competing)
+      actual_mode = mode_str == ChannelMode::DIRECT ? ChannelMode::COMPETING : mode_str
+
+      # Check for mode conflict
+      existing_mode = ctx.storage.get_channel_mode(actual_channel)
+      if existing_mode && existing_mode != actual_mode
+        raise ChannelModeConflictError.new(channel, existing_mode, mode_str)
+      end
+
       ctx.storage.subscribe_to_channel(
         instance_id: ctx.instance_id,
         channel: actual_channel,
-        mode: mode_str == ChannelMode::DIRECT ? ChannelMode::COMPETING : mode_str
+        mode: actual_mode
       )
 
       Subscription.new(channel: actual_channel, mode: mode_str)
@@ -150,6 +160,9 @@ module Shikibu
       # Try to get pending message immediately
       message = try_receive_immediate(ctx, actual_channel, mode_str)
       if message
+        # Call hook
+        ctx.hooks&.on_event_received&.call(ctx.instance_id, actual_channel, message.data)
+
         record_message_received(ctx, activity_id, actual_channel, message)
         return message
       end
@@ -178,11 +191,16 @@ module Shikibu
         published_at: Time.now.iso8601
       )
 
-      ctx.storage.publish_message(
+      result = ctx.storage.publish_message(
         channel: channel,
         data: data,
         metadata: full_metadata
       )
+
+      # Call hook
+      ctx.hooks&.on_event_sent&.call(channel, ctx.workflow_name, data)
+
+      result
     end
 
     # Send a message directly to a specific workflow instance

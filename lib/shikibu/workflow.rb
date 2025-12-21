@@ -220,7 +220,7 @@ module Shikibu
 
         begin
           # Call hooks
-          ctx.hooks&.on_activity_start&.(ctx.instance_id, activity_id, name, attempt)
+          ctx.hooks&.on_activity_start&.call(ctx.instance_id, activity_id, name, attempt)
 
           result = block.call
 
@@ -239,7 +239,7 @@ module Shikibu
           })
 
           # Call hooks
-          ctx.hooks&.on_activity_complete&.(ctx.instance_id, activity_id, name, result, false)
+          ctx.hooks&.on_activity_complete&.call(ctx.instance_id, activity_id, name, result, false)
 
           return result
         rescue StandardError => e
@@ -267,13 +267,16 @@ module Shikibu
             })
 
             # Call hooks
-            ctx.hooks&.on_activity_failed&.(ctx.instance_id, activity_id, name, e, attempt)
+            ctx.hooks&.on_activity_failed&.call(ctx.instance_id, activity_id, name, e, attempt)
 
             raise
           end
 
-          # Wait before retry
+          # Call retry hook
           delay = retry_policy.delay_for(attempt)
+          ctx.hooks&.on_activity_retry&.call(ctx.instance_id, activity_id, name, e, attempt, delay)
+
+          # Wait before retry
           Kernel.sleep(delay)
         end
       end
@@ -281,7 +284,7 @@ module Shikibu
 
     def handle_cached_result(activity_id, cached)
       name = activity_id.split(':').first
-      ctx.hooks&.on_activity_complete&.(ctx.instance_id, activity_id, name, cached[:result], true)
+      ctx.hooks&.on_activity_complete&.call(ctx.instance_id, activity_id, name, cached[:result], true)
     end
 
     def reconstruct_error(cached)

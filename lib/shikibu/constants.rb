@@ -37,6 +37,7 @@ module Shikibu
     COMPENSATION_EXECUTED = 'CompensationExecuted'
     COMPENSATION_FAILED = 'CompensationFailed'
     WORKFLOW_FAILED = 'WorkflowFailed'
+    WORKFLOW_CANCELLED = 'WorkflowCancelled'
   end
 
   # Channel subscription modes

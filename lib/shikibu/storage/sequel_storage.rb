@@ -9,12 +9,14 @@ module Shikibu
     # Sequel-based storage implementation
     class SequelStorage
       attr_reader :db
+      attr_accessor :notify_enabled
 
       DEFAULT_LOCK_TIMEOUT = 300 # 5 minutes
 
       def initialize(database_url, auto_migrate: false)
         @database_url = database_url
         @db = Sequel.connect(database_url)
+        @notify_enabled = false
 
         # Enable extensions based on database type
         configure_database
@@ -44,15 +46,26 @@ module Shikibu
       # ============================================
 
       def save_workflow_definition(workflow_name:, source_hash:, source_code:)
-        @db[:workflow_definitions].insert_conflict(
-          target: %i[workflow_name source_hash],
-          update: { source_code: source_code }
-        ).insert(
-          workflow_name: workflow_name,
-          source_hash: source_hash,
-          source_code: source_code,
-          created_at: current_timestamp
-        )
+        if mysql?
+          # MySQL: Use INSERT IGNORE + UPDATE
+          @db[:workflow_definitions].insert_ignore.insert(
+            workflow_name: workflow_name,
+            source_hash: source_hash,
+            source_code: source_code,
+            created_at: current_timestamp
+          )
+        else
+          # PostgreSQL/SQLite: Use ON CONFLICT
+          @db[:workflow_definitions].insert_conflict(
+            target: %i[workflow_name source_hash],
+            update: { source_code: source_code }
+          ).insert(
+            workflow_name: workflow_name,
+            source_hash: source_hash,
+            source_code: source_code,
+            created_at: current_timestamp
+          )
+        end
       end
 
       def get_workflow_definition(workflow_name:, source_hash:)
@@ -131,7 +144,7 @@ module Shikibu
         threshold = Time.now - stale_threshold_seconds
         @db[:workflow_instances]
           .where(status: Status::RUNNING)
-          .where { lock_expires_at < threshold.iso8601 }
+          .where { lock_expires_at < threshold }
           .where(framework: FRAMEWORK)
           .select(:instance_id, :workflow_name, :locked_by)
           .map(&:to_h)
@@ -150,13 +163,13 @@ module Shikibu
           .where(
             Sequel.|(
               { locked_by: nil },
-              Sequel.lit('lock_expires_at < ?', now.iso8601)
+              Sequel.lit('lock_expires_at < ?', now)
             )
           )
           .update(
             locked_by: worker_id,
-            locked_at: now.iso8601,
-            lock_expires_at: expires_at.iso8601,
+            locked_at: now,
+            lock_expires_at: expires_at,
             lock_timeout_seconds: timeout
           )
 
@@ -181,8 +194,8 @@ module Shikibu
         affected = @db[:workflow_instances]
           .where(instance_id: instance_id, locked_by: worker_id)
           .update(
-            locked_at: now.iso8601,
-            lock_expires_at: expires_at.iso8601
+            locked_at: now,
+            lock_expires_at: expires_at
           )
 
         affected.positive?
@@ -294,20 +307,34 @@ module Shikibu
       # ============================================
 
       def register_timer(instance_id:, timer_id:, expires_at:, activity_id: nil)
-        @db[:workflow_timer_subscriptions].insert_conflict(
-          target: %i[instance_id timer_id],
-          update: { expires_at: expires_at.iso8601, activity_id: activity_id }
-        ).insert(
-          instance_id: instance_id,
-          timer_id: timer_id,
-          expires_at: expires_at.iso8601,
-          activity_id: activity_id,
-          created_at: current_timestamp
-        )
+        if mysql?
+          # MySQL: Use INSERT ... ON DUPLICATE KEY UPDATE
+          @db[:workflow_timer_subscriptions].on_duplicate_key_update(
+            expires_at: expires_at,
+            activity_id: activity_id
+          ).insert(
+            instance_id: instance_id,
+            timer_id: timer_id,
+            expires_at: expires_at,
+            activity_id: activity_id,
+            created_at: current_timestamp
+          )
+        else
+          @db[:workflow_timer_subscriptions].insert_conflict(
+            target: %i[instance_id timer_id],
+            update: { expires_at: expires_at, activity_id: activity_id }
+          ).insert(
+            instance_id: instance_id,
+            timer_id: timer_id,
+            expires_at: expires_at,
+            activity_id: activity_id,
+            created_at: current_timestamp
+          )
+        end
       end
 
       def find_expired_timers(limit: 100)
-        now = Time.now.iso8601
+        now = Time.now
         @db[:workflow_timer_subscriptions]
           .where { expires_at <= now }
           .order(:expires_at)
@@ -348,21 +375,39 @@ module Shikibu
           )
         end
 
+        # Send NOTIFY for new message
+        send_notify(Notify::Channel::CHANNEL_MESSAGE, { ch: channel, msg_id: message_id })
+
         message_id
       end
 
       def subscribe_to_channel(instance_id:, channel:, mode:, activity_id: nil, timeout_at: nil)
-        @db[:channel_subscriptions].insert_conflict(
-          target: %i[instance_id channel],
-          update: { mode: mode, activity_id: activity_id, timeout_at: timeout_at&.iso8601 }
-        ).insert(
-          instance_id: instance_id,
-          channel: channel,
-          mode: mode,
-          activity_id: activity_id,
-          timeout_at: timeout_at&.iso8601,
-          subscribed_at: current_timestamp
-        )
+        if mysql?
+          @db[:channel_subscriptions].on_duplicate_key_update(
+            mode: mode,
+            activity_id: activity_id,
+            timeout_at: timeout_at
+          ).insert(
+            instance_id: instance_id,
+            channel: channel,
+            mode: mode,
+            activity_id: activity_id,
+            timeout_at: timeout_at,
+            subscribed_at: current_timestamp
+          )
+        else
+          @db[:channel_subscriptions].insert_conflict(
+            target: %i[instance_id channel],
+            update: { mode: mode, activity_id: activity_id, timeout_at: timeout_at }
+          ).insert(
+            instance_id: instance_id,
+            channel: channel,
+            mode: mode,
+            activity_id: activity_id,
+            timeout_at: timeout_at,
+            subscribed_at: current_timestamp
+          )
+        end
       end
 
       def unsubscribe_from_channel(instance_id:, channel:)
@@ -377,6 +422,17 @@ module Shikibu
           .first
       end
 
+      # Get the mode for a channel (from first subscription)
+      # @param channel [String] Channel name
+      # @return [String, nil] The mode or nil if no subscriptions exist
+      def get_channel_mode(channel)
+        row = @db[:channel_subscriptions]
+          .where(channel: channel)
+          .select(:mode)
+          .first
+        row&.dig(:mode)
+      end
+
       def find_waiting_subscriptions(channel:, limit: 100)
         @db[:channel_subscriptions]
           .where(channel: channel)
@@ -386,7 +442,7 @@ module Shikibu
       end
 
       def find_timed_out_subscriptions(limit: 100)
-        now = Time.now.iso8601
+        now = Time.now
         @db[:channel_subscriptions]
           .where { timeout_at <= now }
           .where { Sequel.~(timeout_at: nil) }
@@ -442,6 +498,9 @@ module Shikibu
             created_at: current_timestamp
           )
         end
+
+        # Send NOTIFY for new outbox event
+        send_notify(Notify::Channel::OUTBOX_PENDING, { evt_id: event_id, evt_type: event_type })
       end
 
       def get_pending_outbox_events(limit: 100)
@@ -484,8 +543,8 @@ module Shikibu
           @db[:system_locks].insert(
             lock_name: lock_name,
             locked_by: worker_id,
-            locked_at: now.iso8601,
-            lock_expires_at: expires_at.iso8601
+            locked_at: now,
+            lock_expires_at: expires_at
           )
           return true
         rescue Sequel::UniqueConstraintViolation
@@ -495,11 +554,11 @@ module Shikibu
         # Try to take over expired lock
         affected = @db[:system_locks]
           .where(lock_name: lock_name)
-          .where { lock_expires_at < now.iso8601 }
+          .where { lock_expires_at < now }
           .update(
             locked_by: worker_id,
-            locked_at: now.iso8601,
-            lock_expires_at: expires_at.iso8601
+            locked_at: now,
+            lock_expires_at: expires_at
           )
 
         affected.positive?
@@ -518,11 +577,22 @@ module Shikibu
         affected = @db[:system_locks]
           .where(lock_name: lock_name, locked_by: worker_id)
           .update(
-            locked_at: now.iso8601,
-            lock_expires_at: expires_at.iso8601
+            locked_at: now,
+            lock_expires_at: expires_at
           )
 
         affected.positive?
+      end
+
+      # ============================================
+      # Notifications (PostgreSQL LISTEN/NOTIFY)
+      # ============================================
+
+      # Send workflow resumable notification
+      # @param instance_id [String] Workflow instance ID
+      # @param workflow_name [String, nil] Optional workflow name
+      def notify_workflow_resumable(instance_id, workflow_name = nil)
+        send_notify(Notify::Channel::WORKFLOW_RESUMABLE, { wf_id: instance_id, wf_name: workflow_name })
       end
 
       private
@@ -534,8 +604,25 @@ module Shikibu
         end
       end
 
+      # Send PostgreSQL NOTIFY (PostgreSQL-only, no-op for other databases)
+      # @param channel [String] Notification channel name
+      # @param payload [Hash] Payload to send as JSON
+      def send_notify(channel, payload)
+        return unless @notify_enabled && @db.database_type == :postgres
+
+        payload_json = JSON.generate(payload, ascii_only: true)
+        @db.run(Sequel.lit('SELECT pg_notify(?, ?)', channel, payload_json))
+      rescue Sequel::DatabaseError => e
+        warn "[Shikibu::Storage] Failed to send NOTIFY on #{channel}: #{e.message}"
+      end
+
       def current_timestamp
-        Time.now.utc.iso8601
+        # Return Time object - Sequel handles DB-specific formatting
+        Time.now.utc
+      end
+
+      def mysql?
+        @db.database_type == :mysql
       end
 
       def serialize_json(data)

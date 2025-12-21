@@ -40,7 +40,8 @@ module Shikibu
         database_url: config.database_url,
         service_name: config.service_name,
         auto_migrate: config.auto_migrate,
-        hooks: config.hooks
+        hooks: config.hooks,
+        use_listen_notify: config.use_listen_notify
       )
     end
 
@@ -86,18 +87,21 @@ module Shikibu
 
   # Configuration object
   class Configuration
-    attr_accessor :database_url, :service_name, :auto_migrate, :hooks
+    attr_accessor :database_url, :service_name, :auto_migrate, :hooks, :use_listen_notify
 
     def initialize
       @database_url = 'sqlite://shikibu.db'
       @service_name = 'shikibu'
       @auto_migrate = false
       @hooks = nil
+      @use_listen_notify = nil # nil = auto-detect, true/false = manual
     end
   end
 end
 
 # Core requires (needed before App is loaded)
+require_relative 'shikibu/notify/notify_base'
+require_relative 'shikibu/notify/wake_event'
 require_relative 'shikibu/locking'
 require_relative 'shikibu/channels'
 require_relative 'shikibu/context'

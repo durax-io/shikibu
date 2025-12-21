@@ -29,18 +29,24 @@ module Shikibu
     # @param service_name [String] Service name for worker identification
     # @param auto_migrate [Boolean] Whether to auto-apply migrations
     # @param hooks [Object] Optional hooks for observability
-    def initialize(database_url:, service_name: 'shikibu', auto_migrate: false, hooks: nil)
+    # @param use_listen_notify [Boolean, nil] Enable PostgreSQL LISTEN/NOTIFY (nil=auto)
+    def initialize(database_url:, service_name: 'shikibu', auto_migrate: false, hooks: nil, use_listen_notify: nil)
       @database_url = database_url
       @service_name = service_name
       @auto_migrate = auto_migrate
       @hooks = hooks
+      @use_listen_notify = use_listen_notify
       @worker_id = Locking.generate_worker_id(service_name)
       @registered_workflows = {}
       @running = false
       @worker = nil
+      @notify_listener = nil
 
       # Initialize storage
       @storage = Storage::SequelStorage.new(database_url, auto_migrate: auto_migrate)
+
+      # Initialize notify listener for PostgreSQL
+      setup_notify_listener if should_enable_listen_notify?
 
       # Initialize replay engine
       @replay_engine = ReplayEngine.new(
@@ -63,7 +69,15 @@ module Shikibu
       return if @running
 
       @running = true
+
+      # Start notify listener before worker
+      @notify_listener&.start
+
       @worker = Worker.new(self)
+
+      # Register notification handlers
+      register_notify_handlers if @notify_listener
+
       @worker.start
     end
 
@@ -73,6 +87,7 @@ module Shikibu
 
       @running = false
       @worker&.stop
+      @notify_listener&.stop
       @storage.close
     end
 
@@ -173,11 +188,53 @@ module Shikibu
         data: data,
         metadata: metadata
       )
+
+      # Call hook
+      hooks&.on_event_sent&.call(event_type, @service_name, data)
     end
 
     # Get registered workflows
     def registered_workflows
       @registered_workflows.dup
+    end
+
+    # Access the notify listener
+    attr_reader :notify_listener
+
+    private
+
+    def should_enable_listen_notify?
+      return @use_listen_notify unless @use_listen_notify.nil?
+
+      # Auto-detect: enable for PostgreSQL
+      @database_url.start_with?('postgres')
+    end
+
+    def setup_notify_listener
+      @notify_listener = Notify.create_listener(@database_url)
+      @storage.notify_enabled = true
+    end
+
+    def register_notify_handlers
+      # Handle workflow_resumable notifications
+      @notify_listener.subscribe(Notify::Channel::WORKFLOW_RESUMABLE) do |_payload|
+        handle_workflow_resumable_notify
+      end
+
+      # Handle channel_message notifications
+      @notify_listener.subscribe(Notify::Channel::CHANNEL_MESSAGE) do |_payload|
+        handle_channel_message_notify
+      end
+    end
+
+    def handle_workflow_resumable_notify
+      # Wake the resumption loop
+      @worker&.resume_wake_event&.signal
+    end
+
+    def handle_channel_message_notify
+      # Wake the message delivery loop
+      @worker&.message_wake_event&.signal
     end
   end
 end

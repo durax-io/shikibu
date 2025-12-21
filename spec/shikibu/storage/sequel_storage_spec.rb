@@ -85,7 +85,7 @@ RSpec.describe Shikibu::Storage::SequelStorage do
       # Manually expire the lock in the database
       storage.db[:workflow_instances]
         .where(instance_id: instance_id)
-        .update(lock_expires_at: (Time.now - 10).iso8601)
+        .update(lock_expires_at: Time.now - 10)
 
       result = storage.try_acquire_lock(instance_id, 'worker-2')
       expect(result).to be true

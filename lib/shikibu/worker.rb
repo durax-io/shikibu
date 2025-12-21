@@ -9,6 +9,7 @@ module Shikibu
     MESSAGE_CHECK_INTERVAL = 5
 
     attr_reader :app, :storage, :worker_id
+    attr_reader :resume_wake_event, :message_wake_event
 
     def initialize(app)
       @app = app
@@ -18,6 +19,10 @@ module Shikibu
       @threads = []
       @is_leader = false
       @leader_tasks = []
+
+      # Wake events for NOTIFY integration
+      @resume_wake_event = Notify::WakeEvent.new
+      @message_wake_event = Notify::WakeEvent.new
     end
 
     def start
@@ -60,8 +65,10 @@ module Shikibu
 
           if workflows.empty?
             consecutive_empty += 1
-            sleep_time = [2**[consecutive_empty, 5].min, 60].min
-            interruptible_sleep(sleep_time)
+            backoff = calculate_backoff(consecutive_empty)
+
+            # Wait with wake event support (reset backoff on NOTIFY wake)
+            consecutive_empty = 0 if @resume_wake_event.wait(backoff)
           else
             consecutive_empty = 0
             workflows.each do |wf|
@@ -82,8 +89,10 @@ module Shikibu
       while @running
         begin
           # Find subscriptions with pending messages
-          process_pending_messages
-          interruptible_sleep(MESSAGE_CHECK_INTERVAL)
+          messages_delivered = process_pending_messages
+
+          # Wait with wake event support
+          @message_wake_event.wait(MESSAGE_CHECK_INTERVAL) if messages_delivered.zero?
         rescue StandardError => e
           log_error('message_delivery', e)
           interruptible_sleep(5)
@@ -253,6 +262,8 @@ module Shikibu
         .limit(100)
         .all
 
+      delivered_count = 0
+
       waiting.each do |sub|
         break unless @running
 
@@ -265,7 +276,10 @@ module Shikibu
         next unless message
 
         deliver_message(sub, message)
+        delivered_count += 1
       end
+
+      delivered_count
     end
 
     def deliver_message(sub, message)
@@ -300,6 +314,14 @@ module Shikibu
       storage.update_instance_status(instance_id, Status::RUNNING)
     rescue StandardError => e
       log_error("deliver_message(#{instance_id})", e)
+    end
+
+    def calculate_backoff(consecutive_empty)
+      # Exponential backoff: 2, 4, 8, 16, 32, max 60 seconds + jitter
+      base = WORKFLOW_POLL_INTERVAL
+      exp = [consecutive_empty, 5].min
+      backoff = base * (2**exp)
+      [backoff, 60].min + rand * 3
     end
 
     def interruptible_sleep(seconds)

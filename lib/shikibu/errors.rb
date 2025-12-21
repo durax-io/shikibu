@@ -57,6 +57,18 @@ module Shikibu
     end
   end
 
+  # Raised when subscribing with a different mode than the channel's established mode
+  class ChannelModeConflictError < Error
+    attr_reader :channel, :existing_mode, :requested_mode
+
+    def initialize(channel, existing_mode, requested_mode)
+      @channel = channel
+      @existing_mode = existing_mode
+      @requested_mode = requested_mode
+      super("Channel '#{channel}' is already configured as '#{existing_mode}' mode. Cannot subscribe with '#{requested_mode}' mode.")
+    end
+  end
+
   # Raised when a lock cannot be acquired
   class LockNotAcquiredError < Error
     attr_reader :instance_id
