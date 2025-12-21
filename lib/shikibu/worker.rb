@@ -7,8 +7,10 @@ module Shikibu
     TIMER_CHECK_INTERVAL = 10
     STALE_LOCK_INTERVAL = 60
     MESSAGE_CHECK_INTERVAL = 5
+    MESSAGE_CLEANUP_INTERVAL = 3600 # 1 hour
+    DEFAULT_MESSAGE_RETENTION_DAYS = 7
 
-    attr_reader :app, :storage, :worker_id, :resume_wake_event, :message_wake_event
+    attr_reader :app, :storage, :worker_id, :resume_wake_event, :message_wake_event, :outbox_wake_event
 
     def initialize(app)
       @app = app
@@ -22,6 +24,7 @@ module Shikibu
       # Wake events for NOTIFY integration
       @resume_wake_event = Notify::WakeEvent.new
       @message_wake_event = Notify::WakeEvent.new
+      @outbox_wake_event = Notify::WakeEvent.new
     end
 
     def start
@@ -131,6 +134,8 @@ module Shikibu
       @leader_tasks << Thread.new { run_timer_check }
       @leader_tasks << Thread.new { run_stale_lock_cleanup }
       @leader_tasks << Thread.new { run_timeout_check }
+      @leader_tasks << Thread.new { run_message_cleanup }
+      @leader_tasks << Thread.new { run_outbox_relay } if app.outbox_enabled?
     end
 
     def stop_leader_tasks
@@ -159,7 +164,7 @@ module Shikibu
       end
     end
 
-    # Cleanup stale locks (leader only)
+    # Cleanup stale locks and resume workflows (leader only)
     def run_stale_lock_cleanup
       while @running && @is_leader
         begin
@@ -168,10 +173,15 @@ module Shikibu
           stale.each do |wf|
             break unless @running
 
-            # Force release and mark for resumption
+            instance_id = wf[:instance_id]
+
+            # Force release lock
             storage.db[:workflow_instances]
-                   .where(instance_id: wf[:instance_id])
+                   .where(instance_id: instance_id)
                    .update(locked_by: nil, locked_at: nil, lock_expires_at: nil)
+
+            # Resume the workflow (like Edda's auto_resume_stale_workflows_periodically)
+            resume_workflow_safe(instance_id)
           end
 
           interruptible_sleep(STALE_LOCK_INTERVAL)
@@ -200,6 +210,46 @@ module Shikibu
           interruptible_sleep(5)
         end
       end
+    end
+
+    # Cleanup old channel messages (leader only)
+    # Messages older than retention_days are deleted to prevent database growth
+    def run_message_cleanup
+      retention_days = app.message_retention_days || DEFAULT_MESSAGE_RETENTION_DAYS
+
+      while @running && @is_leader
+        begin
+          deleted_count = storage.cleanup_old_channel_messages(retention_days: retention_days)
+
+          warn "[Shikibu::Worker] Cleaned up #{deleted_count} old channel messages" if deleted_count.positive?
+
+          interruptible_sleep(MESSAGE_CLEANUP_INTERVAL)
+        rescue StandardError => e
+          log_error('message_cleanup', e)
+          interruptible_sleep(60)
+        end
+      end
+    end
+
+    # Relay outbox events to external message broker (leader only)
+    def run_outbox_relay
+      relayer = Outbox::Relayer.new(
+        storage: storage,
+        broker_url: app.broker_url,
+        wake_event: @outbox_wake_event,
+        poll_interval: app.outbox_poll_interval,
+        max_retries: app.outbox_max_retries,
+        max_age_hours: app.outbox_max_age_hours
+      )
+
+      relayer.start
+
+      # Wait while still leader
+      interruptible_sleep(1) while @running && @is_leader
+
+      relayer.stop
+    rescue StandardError => e
+      log_error('outbox_relay', e)
     end
 
     def resume_workflow_safe(instance_id)

@@ -33,7 +33,7 @@ Metrics/PerceivedComplexity:
   Max: 15
 
 Metrics/ParameterLists:
-  Max: 8
+  Max: 12
 
 # Spec-specific exclusions
 Style/GlobalVars:

@@ -1,0 +1,227 @@
+# frozen_string_literal: true
+
+require 'net/http'
+require 'json'
+
+module Shikibu
+  module Outbox
+    # Background relayer for publishing outbox events to external message brokers.
+    #
+    # The relayer polls the database for pending events and publishes them
+    # as CloudEvents to a configured HTTP endpoint. It implements exponential
+    # backoff for retries and graceful shutdown.
+    #
+    # @example
+    #   relayer = Shikibu::Outbox::Relayer.new(
+    #     storage: storage,
+    #     broker_url: 'http://broker-ingress.default.svc.cluster.local'
+    #   )
+    #   relayer.start
+    #   # ... later ...
+    #   relayer.stop
+    #
+    class Relayer
+      DEFAULT_POLL_INTERVAL = 1.0
+      DEFAULT_MAX_RETRIES = 3
+      DEFAULT_BATCH_SIZE = 10
+      MAX_BACKOFF = 30.0
+      HTTP_OPEN_TIMEOUT = 10
+      HTTP_READ_TIMEOUT = 30
+
+      attr_reader :storage, :broker_url, :poll_interval, :max_retries, :batch_size, :max_age_hours
+
+      def initialize(storage:, broker_url:, wake_event: nil, poll_interval: DEFAULT_POLL_INTERVAL,
+                     max_retries: DEFAULT_MAX_RETRIES, batch_size: DEFAULT_BATCH_SIZE, max_age_hours: nil)
+        @storage = storage
+        @broker_url = URI.parse(broker_url)
+        @wake_event = wake_event
+        @poll_interval = poll_interval
+        @max_retries = max_retries
+        @batch_size = batch_size
+        @max_age_hours = max_age_hours
+        @running = false
+        @thread = nil
+      end
+
+      def start
+        return if @running
+
+        @running = true
+        @thread = Thread.new { poll_loop }
+        log_info("started (broker=#{@broker_url}, poll_interval=#{@poll_interval}s)")
+      end
+
+      def stop
+        return unless @running
+
+        @running = false
+        @wake_event&.signal # Wake up if waiting
+        @thread&.join(5)
+        log_info('stopped')
+      end
+
+      def running?
+        @running
+      end
+
+      private
+
+      def poll_loop
+        consecutive_empty = 0
+
+        while @running
+          begin
+            count = poll_and_publish
+            consecutive_empty = count.zero? ? consecutive_empty + 1 : 0
+          rescue StandardError => e
+            log_error('poll_loop', e)
+            consecutive_empty = 0 # Reset on error to avoid long backoffs
+          end
+
+          backoff = calculate_backoff(consecutive_empty)
+          wait_with_wake(backoff)
+        end
+      end
+
+      def poll_and_publish
+        events = @storage.get_pending_outbox_events(limit: @batch_size)
+        return 0 if events.empty?
+
+        log_debug("processing #{events.size} pending outbox events")
+
+        events.each do |event|
+          break unless @running
+
+          publish_event(event)
+        end
+
+        events.size
+      end
+
+      def publish_event(event)
+        event_id = event[:event_id]
+        retry_count = event[:retry_count] || 0
+
+        # Check max age
+        if expired?(event)
+          @storage.mark_outbox_expired(event_id, "Exceeded max age (#{@max_age_hours} hours)")
+          log_warn("event #{event_id} exceeded max age, marking as expired")
+          return
+        end
+
+        # Check max retries
+        if retry_count >= @max_retries
+          @storage.mark_outbox_invalid(event_id, "Exceeded max retries (#{@max_retries})")
+          log_warn("event #{event_id} exceeded max retries, marking as invalid")
+          return
+        end
+
+        # Build and send CloudEvent
+        response = send_cloud_event(event)
+
+        case response
+        when Net::HTTPSuccess
+          @storage.mark_outbox_published(event_id)
+          log_info("published event #{event_id}")
+        when Net::HTTPClientError
+          # 4xx errors are permanent failures
+          @storage.mark_outbox_invalid(event_id, "HTTP #{response.code}: #{response.message}")
+          log_error_msg("permanent error for event #{event_id}: HTTP #{response.code}")
+        else
+          # 5xx or other errors are retryable
+          @storage.mark_outbox_failed(event_id, "HTTP #{response.code}: #{response.message}")
+          retry_msg = "retry #{retry_count + 1}/#{@max_retries}"
+          log_warn("server error for event #{event_id} (#{retry_msg}): HTTP #{response.code}")
+        end
+      rescue SocketError, Errno::ECONNREFUSED, Errno::ETIMEDOUT, Net::OpenTimeout, Net::ReadTimeout => e
+        # Network errors are retryable
+        @storage.mark_outbox_failed(event_id, "#{e.class}: #{e.message}")
+        log_warn("network error for event #{event_id} (retry #{retry_count + 1}/#{@max_retries}): #{e.message}")
+      rescue StandardError => e
+        # Unknown errors are retryable (safety net)
+        @storage.mark_outbox_failed(event_id, "#{e.class}: #{e.message}")
+        log_error('publish_event', e)
+      end
+
+      def send_cloud_event(event)
+        http = Net::HTTP.new(@broker_url.host, @broker_url.port)
+        http.use_ssl = @broker_url.scheme == 'https'
+        http.open_timeout = HTTP_OPEN_TIMEOUT
+        http.read_timeout = HTTP_READ_TIMEOUT
+
+        path = @broker_url.path.empty? ? '/' : @broker_url.path
+        request = Net::HTTP::Post.new(path)
+        request['Content-Type'] = 'application/cloudevents+json'
+
+        cloud_event = {
+          specversion: '1.0',
+          id: event[:event_id],
+          type: event[:event_type],
+          source: event[:event_source],
+          datacontenttype: event[:content_type] || 'application/json',
+          time: format_time(event[:created_at]),
+          data: event[:event_data]
+        }
+
+        request.body = cloud_event.to_json
+        http.request(request)
+      end
+
+      def format_time(time)
+        return time.iso8601 if time.respond_to?(:iso8601)
+
+        time.to_s
+      end
+
+      def expired?(event)
+        return false unless @max_age_hours
+
+        created_at = event[:created_at]
+        return false unless created_at
+
+        age_hours = (Time.now - created_at) / 3600.0
+        age_hours > @max_age_hours
+      end
+
+      def calculate_backoff(consecutive_empty)
+        return @poll_interval if consecutive_empty.zero?
+
+        # Exponential backoff: 2s, 4s, 8s, 16s, max 30s
+        exp = [consecutive_empty, 4].min
+        backoff = @poll_interval * (2**exp)
+        jitter = rand * backoff * 0.3
+        [backoff + jitter, MAX_BACKOFF].min
+      end
+
+      def wait_with_wake(backoff)
+        if @wake_event
+          @wake_event.wait(backoff)
+        else
+          sleep(backoff)
+        end
+      end
+
+      def log_info(message)
+        warn "[Shikibu::Outbox::Relayer] #{message}"
+      end
+
+      def log_warn(message)
+        warn "[Shikibu::Outbox::Relayer] WARNING: #{message}"
+      end
+
+      def log_debug(message)
+        # Only log in debug mode if needed
+        # warn "[Shikibu::Outbox::Relayer] DEBUG: #{message}"
+      end
+
+      def log_error(context, error)
+        warn "[Shikibu::Outbox::Relayer] ERROR in #{context}: #{error.class}: #{error.message}"
+        warn error.backtrace.first(5).join("\n") if error.backtrace
+      end
+
+      def log_error_msg(message)
+        warn "[Shikibu::Outbox::Relayer] ERROR: #{message}"
+      end
+    end
+  end
+end

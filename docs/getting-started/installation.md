@@ -99,9 +99,17 @@ Shikibu.configure do |config|
   config.service_name = 'my-service'
 
   # Optional
-  config.auto_migrate = true      # Auto-create tables (default: false)
-  config.use_listen_notify = true # PostgreSQL LISTEN/NOTIFY (default: auto-detect)
-  config.hooks = MyHooks.new      # Lifecycle hooks for observability
+  config.auto_migrate = true            # Auto-create tables (default: false)
+  config.use_listen_notify = true       # PostgreSQL LISTEN/NOTIFY (default: auto-detect)
+  config.message_retention_days = 7     # Days to keep channel messages (default: 7)
+  config.hooks = MyHooks.new            # Lifecycle hooks for observability
+
+  # Transactional Outbox (optional)
+  config.outbox_enabled = true          # Enable outbox event relay (default: false)
+  config.broker_url = 'http://broker.example.com/events'  # HTTP endpoint for CloudEvents
+  config.outbox_poll_interval = 1.0     # Polling interval in seconds (default: 1.0)
+  config.outbox_max_retries = 3         # Max retry attempts (default: 3)
+  config.outbox_max_age_hours = 24      # Max event age before expiration (optional)
 end
 ```
 

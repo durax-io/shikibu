@@ -528,6 +528,24 @@ module Shikibu
           )
       end
 
+      def mark_outbox_expired(event_id, error_message)
+        @db[:outbox_events]
+          .where(event_id: event_id)
+          .update(
+            status: OutboxStatus::EXPIRED,
+            last_error: error_message
+          )
+      end
+
+      def mark_outbox_invalid(event_id, error_message)
+        @db[:outbox_events]
+          .where(event_id: event_id)
+          .update(
+            status: OutboxStatus::INVALID,
+            last_error: error_message
+          )
+      end
+
       # ============================================
       # System Locks
       # ============================================
@@ -591,6 +609,16 @@ module Shikibu
       # @param workflow_name [String, nil] Optional workflow name
       def notify_workflow_resumable(instance_id, workflow_name = nil)
         send_notify(Notify::Channel::WORKFLOW_RESUMABLE, { wf_id: instance_id, wf_name: workflow_name })
+      end
+
+      # Cleanup old channel messages older than retention_days
+      # @param retention_days [Integer] Number of days to retain messages
+      # @return [Integer] Number of deleted messages
+      def cleanup_old_channel_messages(retention_days:)
+        cutoff_time = Time.now - (retention_days * 24 * 60 * 60)
+        @db[:channel_messages]
+          .where { published_at < cutoff_time }
+          .delete
       end
 
       private

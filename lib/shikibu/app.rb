@@ -22,7 +22,8 @@ module Shikibu
   #   app.shutdown
   #
   class App
-    attr_reader :storage, :worker_id, :service_name, :hooks
+    attr_reader :storage, :worker_id, :service_name, :hooks, :message_retention_days,
+                :outbox_enabled, :broker_url, :outbox_poll_interval, :outbox_max_retries, :outbox_max_age_hours
 
     # Create a new Shikibu application
     # @param database_url [String] Database connection URL
@@ -30,17 +31,35 @@ module Shikibu
     # @param auto_migrate [Boolean] Whether to auto-apply migrations
     # @param hooks [Object] Optional hooks for observability
     # @param use_listen_notify [Boolean, nil] Enable PostgreSQL LISTEN/NOTIFY (nil=auto)
-    def initialize(database_url:, service_name: 'shikibu', auto_migrate: false, hooks: nil, use_listen_notify: nil)
+    # @param message_retention_days [Integer] Days to retain channel messages (default: 7)
+    # @param outbox_enabled [Boolean] Enable outbox relayer (default: false)
+    # @param broker_url [String, nil] Message broker URL for outbox events
+    # @param outbox_poll_interval [Float] Outbox polling interval in seconds (default: 1.0)
+    # @param outbox_max_retries [Integer] Max retries for outbox events (default: 3)
+    # @param outbox_max_age_hours [Float, nil] Max age for outbox events in hours (default: nil)
+    def initialize(database_url:, service_name: 'shikibu', auto_migrate: false, hooks: nil,
+                   use_listen_notify: nil, message_retention_days: 7,
+                   outbox_enabled: false, broker_url: nil, outbox_poll_interval: 1.0,
+                   outbox_max_retries: 3, outbox_max_age_hours: nil)
       @database_url = database_url
       @service_name = service_name
       @auto_migrate = auto_migrate
       @hooks = hooks
       @use_listen_notify = use_listen_notify
+      @message_retention_days = message_retention_days
+      @outbox_enabled = outbox_enabled
+      @broker_url = broker_url
+      @outbox_poll_interval = outbox_poll_interval
+      @outbox_max_retries = outbox_max_retries
+      @outbox_max_age_hours = outbox_max_age_hours
       @worker_id = Locking.generate_worker_id(service_name)
       @registered_workflows = {}
       @running = false
       @worker = nil
       @notify_listener = nil
+
+      # Validate outbox configuration
+      raise ArgumentError, 'broker_url is required when outbox_enabled is true' if @outbox_enabled && @broker_url.nil?
 
       # Initialize storage
       @storage = Storage::SequelStorage.new(database_url, auto_migrate: auto_migrate)
@@ -54,6 +73,11 @@ module Shikibu
         worker_id: @worker_id,
         hooks: @hooks
       )
+    end
+
+    # Check if outbox relayer is enabled
+    def outbox_enabled?
+      @outbox_enabled
     end
 
     # Register a workflow class
@@ -225,6 +249,13 @@ module Shikibu
       @notify_listener.subscribe(Notify::Channel::CHANNEL_MESSAGE) do |_payload|
         handle_channel_message_notify
       end
+
+      # Handle outbox_pending notifications (only if outbox is enabled)
+      return unless @outbox_enabled
+
+      @notify_listener.subscribe(Notify::Channel::OUTBOX_PENDING) do |_payload|
+        handle_outbox_pending_notify
+      end
     end
 
     def handle_workflow_resumable_notify
@@ -235,6 +266,11 @@ module Shikibu
     def handle_channel_message_notify
       # Wake the message delivery loop
       @worker&.message_wake_event&.signal
+    end
+
+    def handle_outbox_pending_notify
+      # Wake the outbox relayer
+      @worker&.outbox_wake_event&.signal
     end
   end
 end

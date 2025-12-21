@@ -217,4 +217,151 @@ RSpec.describe Shikibu::Storage::SequelStorage do
       expect(message[:channel]).to eq('test-channel')
     end
   end
+
+  describe '#cleanup_old_channel_messages' do
+    it 'deletes messages older than retention days' do
+      # Publish a message
+      storage.publish_message(
+        channel: 'test-channel',
+        data: { event: 'old' }
+      )
+
+      # Make it old by updating published_at directly
+      storage.db[:channel_messages].update(published_at: Time.now - (10 * 24 * 60 * 60)) # 10 days ago
+
+      # Publish a recent message
+      storage.publish_message(
+        channel: 'test-channel',
+        data: { event: 'recent' }
+      )
+
+      # Cleanup with 7 day retention
+      deleted_count = storage.cleanup_old_channel_messages(retention_days: 7)
+
+      expect(deleted_count).to eq(1)
+
+      # Verify only recent message remains
+      remaining = storage.db[:channel_messages].all
+      expect(remaining.length).to eq(1)
+      expect(remaining[0][:data]).to include('recent')
+    end
+
+    it 'returns 0 when no old messages exist' do
+      storage.publish_message(
+        channel: 'test-channel',
+        data: { event: 'recent' }
+      )
+
+      deleted_count = storage.cleanup_old_channel_messages(retention_days: 7)
+
+      expect(deleted_count).to eq(0)
+    end
+  end
+
+  describe 'outbox operations' do
+    let(:event_id) { 'evt-test-123' }
+
+    describe '#add_outbox_event and #get_pending_outbox_events' do
+      it 'adds and retrieves pending events' do
+        storage.add_outbox_event(
+          event_id: event_id,
+          event_type: 'order.created',
+          event_source: 'order-service',
+          event_data: { order_id: 'o-123' }
+        )
+
+        events = storage.get_pending_outbox_events(limit: 100)
+        expect(events.length).to eq(1)
+        expect(events[0][:event_id]).to eq(event_id)
+        expect(events[0][:event_type]).to eq('order.created')
+        expect(events[0][:event_source]).to eq('order-service')
+      end
+    end
+
+    describe '#mark_outbox_published' do
+      it 'marks event as published' do
+        storage.add_outbox_event(
+          event_id: event_id,
+          event_type: 'order.created',
+          event_source: 'order-service',
+          event_data: {}
+        )
+
+        storage.mark_outbox_published(event_id)
+
+        # Event should no longer be pending
+        events = storage.get_pending_outbox_events(limit: 100)
+        expect(events).to be_empty
+
+        # Verify status directly
+        row = storage.db[:outbox_events].where(event_id: event_id).first
+        expect(row[:status]).to eq(Shikibu::OutboxStatus::PUBLISHED)
+        expect(row[:published_at]).not_to be_nil
+      end
+    end
+
+    describe '#mark_outbox_failed' do
+      it 'marks event as failed and increments retry count' do
+        storage.add_outbox_event(
+          event_id: event_id,
+          event_type: 'order.created',
+          event_source: 'order-service',
+          event_data: {}
+        )
+
+        storage.mark_outbox_failed(event_id, 'Connection timeout')
+
+        row = storage.db[:outbox_events].where(event_id: event_id).first
+        expect(row[:status]).to eq(Shikibu::OutboxStatus::FAILED)
+        expect(row[:retry_count]).to eq(1)
+        expect(row[:last_error]).to eq('Connection timeout')
+
+        # Event should still be pending (for retry)
+        events = storage.get_pending_outbox_events(limit: 100)
+        expect(events.length).to eq(1)
+      end
+    end
+
+    describe '#mark_outbox_expired' do
+      it 'marks event as expired' do
+        storage.add_outbox_event(
+          event_id: event_id,
+          event_type: 'order.created',
+          event_source: 'order-service',
+          event_data: {}
+        )
+
+        storage.mark_outbox_expired(event_id, 'Exceeded max age')
+
+        row = storage.db[:outbox_events].where(event_id: event_id).first
+        expect(row[:status]).to eq(Shikibu::OutboxStatus::EXPIRED)
+        expect(row[:last_error]).to eq('Exceeded max age')
+
+        # Event should no longer be pending
+        events = storage.get_pending_outbox_events(limit: 100)
+        expect(events).to be_empty
+      end
+    end
+
+    describe '#mark_outbox_invalid' do
+      it 'marks event as invalid' do
+        storage.add_outbox_event(
+          event_id: event_id,
+          event_type: 'order.created',
+          event_source: 'order-service',
+          event_data: {}
+        )
+
+        storage.mark_outbox_invalid(event_id, 'HTTP 400: Bad Request')
+
+        row = storage.db[:outbox_events].where(event_id: event_id).first
+        expect(row[:status]).to eq(Shikibu::OutboxStatus::INVALID)
+        expect(row[:last_error]).to eq('HTTP 400: Bad Request')
+
+        # Event should no longer be pending
+        events = storage.get_pending_outbox_events(limit: 100)
+        expect(events).to be_empty
+      end
+    end
+  end
 end

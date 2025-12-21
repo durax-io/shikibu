@@ -27,6 +27,7 @@ Shikibu is a lightweight durable execution framework for Ruby that runs as a **l
 - **Workflow & Activity**: Clear separation between orchestration logic and business logic
 - **Saga Pattern**: Automatic compensation on failure with `on_failure`
 - **Multi-worker Execution**: Run workflows safely across multiple servers or containers
+- **Transactional Outbox**: Reliable event publishing to external brokers with guaranteed delivery
 - **CloudEvents Support**: Native support for CloudEvents protocol via Rack middleware
 - **Event & Timer Waiting**: Free up worker resources while waiting for events or timers
 - **Channel API**: Channel-based messaging (broadcast/competing/direct modes)
