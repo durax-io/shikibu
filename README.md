@@ -4,6 +4,7 @@
 
 > Lightweight durable execution framework for Ruby - no separate server required
 
+[![CI](https://github.com/i2y/shikibu/actions/workflows/ci.yml/badge.svg)](https://github.com/i2y/shikibu/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Ruby 3.3+](https://img.shields.io/badge/ruby-3.3+-CC342D.svg)](https://www.ruby-lang.org/)
 [![GitHub](https://img.shields.io/badge/github-shikibu-blue.svg)](https://github.com/i2y/shikibu)
@@ -434,25 +435,21 @@ Each framework identifies its workflows via the `framework` column (`ruby`, `pyt
 
 ## Development
 
-### Running Tests
+This project uses [just](https://github.com/casey/just) as a command runner.
 
 ```bash
-# Unit tests
-bundle exec rspec
+just              # Show available commands
+just install      # Install dependencies
+just test         # Run unit tests
+just test-file FILE  # Run specific test file
+just lint         # Run RuboCop
+just fix          # Auto-fix lint issues
+just check        # Run lint + tests
 
 # Integration tests (requires Docker)
-RUN_INTEGRATION_TESTS=1 bundle exec rspec --tag integration
-
-# Specific integration test
-RUN_INTEGRATION_TESTS=1 bundle exec rspec spec/integration/postgresql_spec.rb
-RUN_INTEGRATION_TESTS=1 bundle exec rspec spec/integration/mysql_spec.rb
-```
-
-### Linting
-
-```bash
-bundle exec rubocop
-bundle exec rubocop -a  # Auto-fix
+just test-integration  # Run all integration tests
+just test-pg           # PostgreSQL only
+just test-mysql        # MySQL only
 ```
 
 ## Requirements
