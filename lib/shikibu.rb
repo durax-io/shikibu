@@ -99,6 +99,7 @@ end
 
 # Core requires (needed before App is loaded)
 require_relative 'shikibu/locking'
+require_relative 'shikibu/channels'
 require_relative 'shikibu/context'
 require_relative 'shikibu/workflow'
 require_relative 'shikibu/activity'

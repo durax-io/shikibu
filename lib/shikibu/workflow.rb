@@ -184,6 +184,10 @@ module Shikibu
       ctx.receive(channel, timeout: timeout, mode: mode)
     end
 
+    def try_receive(channel, mode: ChannelMode::BROADCAST)
+      ctx.try_receive(channel, mode: mode)
+    end
+
     def publish(channel, data, metadata: nil)
       ctx.publish(channel, data, metadata: metadata)
     end

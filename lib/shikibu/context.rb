@@ -101,32 +101,33 @@ module Shikibu
 
     # Subscribe to a channel
     # @param channel [String] Channel name
-    # @param mode [String] Subscription mode (broadcast, competing, direct)
-    def subscribe(channel, mode: ChannelMode::BROADCAST)
-      if mode == ChannelMode::DIRECT
+    # @param mode [Symbol, String] Subscription mode (:broadcast, :competing, :direct)
+    # @return [Channels::Subscription]
+    def subscribe(channel, mode: :broadcast)
+      mode_str = mode.to_s
+      if mode_str == ChannelMode::DIRECT
         @direct_subscriptions.add(channel)
       end
 
-      @storage.subscribe_to_channel(
-        instance_id: @instance_id,
-        channel: channel,
-        mode: mode
-      )
+      Channels.subscribe(self, channel, mode: mode)
     end
 
     # Unsubscribe from a channel
     # @param channel [String] Channel name
     def unsubscribe(channel)
       @direct_subscriptions.delete(channel)
-      @storage.unsubscribe_from_channel(
-        instance_id: @instance_id,
-        channel: channel
-      )
+      Channels.unsubscribe(self, channel)
     end
 
     # Get list of direct subscriptions
     def direct_subscriptions
       @direct_subscriptions.to_a
+    end
+
+    # List all active subscriptions
+    # @return [Array<Channels::Subscription>]
+    def subscriptions
+      Channels.subscriptions(self)
     end
 
     # Restart workflow with new input (tail recursion pattern)
@@ -164,49 +165,37 @@ module Shikibu
     # Wait for a message on a channel
     # @param channel [String] Channel name
     # @param timeout [Numeric, nil] Timeout in seconds
-    # @param mode [String] Subscription mode
-    def receive(channel, timeout: nil, mode: ChannelMode::BROADCAST)
-      activity_id = generate_activity_id("receive:#{channel}")
+    # @param mode [Symbol, String] Subscription mode
+    # @return [Channels::Message]
+    def receive(channel, timeout: nil, mode: :broadcast)
+      Channels.receive(self, channel, timeout: timeout, mode: mode)
+    end
 
-      # Check if already received in history
-      if replaying? && has_cached_result?(activity_id)
-        return get_cached_result(activity_id)
-      end
-
-      timeout_at = timeout ? Time.now + timeout : nil
-
-      raise WaitForChannelSignal.new(
-        channel: channel,
-        mode: mode,
-        timeout_at: timeout_at,
-        activity_id: activity_id
-      )
+    # Try to receive without blocking (returns nil if no message)
+    # @param channel [String] Channel name
+    # @param mode [Symbol, String] Subscription mode
+    # @return [Channels::Message, nil]
+    def try_receive(channel, mode: :broadcast)
+      Channels.try_receive(self, channel, mode: mode)
     end
 
     # Publish a message to a channel
     # @param channel [String] Channel name
     # @param data [Object] Message data
     # @param metadata [Hash, nil] Optional metadata
+    # @return [String] Message ID
     def publish(channel, data, metadata: nil)
-      @storage.publish_message(
-        channel: channel,
-        data: data,
-        metadata: metadata
-      )
+      Channels.publish(self, channel, data, metadata: metadata)
     end
 
     # Send a message directly to another workflow instance
     # @param target_instance_id [String] Target workflow instance ID
     # @param channel [String] Channel name
     # @param data [Object] Message data
-    def send_to(target_instance_id, channel, data)
-      # Use direct channel format: "channel:instance_id"
-      direct_channel = "#{channel}:#{target_instance_id}"
-      @storage.publish_message(
-        channel: direct_channel,
-        data: data,
-        metadata: { source_instance_id: @instance_id }
-      )
+    # @param metadata [Hash, nil] Optional metadata
+    # @return [String] Message ID
+    def send_to(target_instance_id, channel, data, metadata: nil)
+      Channels.send_to(self, target_instance_id, channel, data, metadata: metadata)
     end
   end
 end
