@@ -17,17 +17,7 @@ jobs:
         with:
           ruby-version: '3.3'
           bundler-cache: true
-      - name: Debug info
-        run: |
-          ruby --version
-          bundle --version
-          bundle exec rubocop --version
       - name: Run RuboCop
-        run: |
-          echo "Testing single file first..."
-          bundle exec rubocop lib/shikibu/version.rb --no-parallel
-          echo "Single file done, running full check..."
-          bundle exec rubocop --no-parallel
-        timeout-minutes: 5
+        run: bundle exec rubocop
       - name: Run tests
         run: bundle exec rspec

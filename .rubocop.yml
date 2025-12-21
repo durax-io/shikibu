@@ -6,6 +6,8 @@ AllCops:
   SuggestExtensions: false
   Exclude:
     - 'examples/**/*'
+    - 'schema/**/*'
+    - 'vendor/**/*'
 
 Metrics/MethodLength:
   Max: 50
