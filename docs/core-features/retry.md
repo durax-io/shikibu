@@ -161,6 +161,12 @@ end
 Retries work seamlessly with the Saga pattern:
 
 ```ruby
+# Register compensation at startup
+Shikibu.register_compensation(:refund_payment) do |_ctx, order_id:|
+  PaymentService.refund(order_id)
+end
+
+# In workflow
 def execute(order_id:)
   # This will retry up to 3 times
   payment = activity :charge do
@@ -168,7 +174,7 @@ def execute(order_id:)
   end
 
   # Compensation only runs if all retries fail
-  on_failure { PaymentService.refund(order_id) }
+  on_failure :refund_payment, order_id: order_id
 
   # If charge eventually succeeds after retries,
   # compensation is registered but won't run

@@ -42,6 +42,15 @@ module ShippingService
   end
 end
 
+# Register compensation functions
+Shikibu.register_compensation(:cancel_reservation) do |_ctx, reservation_id:|
+  InventoryService.cancel(reservation_id)
+end
+
+Shikibu.register_compensation(:refund_payment) do |_ctx, payment_id:|
+  PaymentService.refund(payment_id)
+end
+
 # Define the Order Saga workflow
 class OrderSaga < Shikibu::Workflow
   workflow_name 'order_saga'
@@ -53,13 +62,13 @@ class OrderSaga < Shikibu::Workflow
     reservation = activity :reserve_inventory do
       InventoryService.reserve(order_id, quantity)
     end
-    on_failure { InventoryService.cancel(reservation[:reservation_id]) }
+    on_failure :cancel_reservation, reservation_id: reservation[:reservation_id]
 
     # Step 2: Process payment
     payment = activity :process_payment, retry_policy: payment_retry do
       PaymentService.charge(order_id, amount)
     end
-    on_failure { PaymentService.refund(payment[:payment_id]) }
+    on_failure :refund_payment, payment_id: payment[:payment_id]
 
     # Step 3: Schedule shipping
     shipping = activity :schedule_shipping do

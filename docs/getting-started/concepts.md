@@ -144,18 +144,24 @@ end
 When a workflow fails, **compensation** runs previously registered rollback actions:
 
 ```ruby
+# Register compensations at startup
+Shikibu.register_compensation(:refund_payment) do |_ctx, order_id:|
+  PaymentService.refund(order_id)
+end
+
+# In workflow
 def execute(order_id:)
   # Step 1
   activity :charge do
     PaymentService.charge(order_id)
   end
-  on_failure { PaymentService.refund(order_id) }
+  on_failure :refund_payment, order_id: order_id
 
   # Step 2
   activity :ship do
     ShippingService.ship(order_id)  # Fails!
   end
-  # on_failure from Step 1 runs: PaymentService.refund
+  # Compensation runs: PaymentService.refund
 
   { status: 'completed' }
 end

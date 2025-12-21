@@ -138,6 +138,11 @@ graph TB
 ```ruby
 require 'shikibu'
 
+# Register compensation functions
+Shikibu.register_compensation(:refund_payment) do |_ctx, order_id:|
+  PaymentService.refund(order_id)
+end
+
 class OrderWorkflow < Shikibu::Workflow
   workflow_name 'order_workflow'
 
@@ -146,7 +151,7 @@ class OrderWorkflow < Shikibu::Workflow
       PaymentService.charge(order_id, amount)
     end
 
-    on_failure { PaymentService.refund(order_id) }
+    on_failure :refund_payment, order_id: order_id
 
     { order_id: order_id, status: 'completed', payment: result }
   end

@@ -22,6 +22,16 @@ Shikibu.configure do |config|
 end
 ```
 
+### Register Compensations
+
+```ruby
+# config/initializers/shikibu_compensations.rb
+Shikibu.register_compensation(:refund_order_payment) do |_ctx, order_id:|
+  order = Order.find(order_id)
+  PaymentService.refund(order)
+end
+```
+
 ### Define Workflows
 
 Create a dedicated directory for workflows:
@@ -39,7 +49,7 @@ class OrderWorkflow < Shikibu::Workflow
     payment = activity :process_payment do
       PaymentService.charge(order)
     end
-    on_failure { PaymentService.refund(order) }
+    on_failure :refund_order_payment, order_id: order_id
 
     activity :send_confirmation do
       OrderMailer.confirmation(order).deliver_later
@@ -190,6 +200,12 @@ end
 ### Transactions
 
 ```ruby
+# Register compensation
+Shikibu.register_compensation(:destroy_order) do |_ctx, order_id:|
+  Order.find(order_id).destroy
+end
+
+# In workflow
 def execute(order_id:)
   # Activity wraps AR transaction
   order = activity :create_order do
@@ -200,9 +216,7 @@ def execute(order_id:)
     end
   end
 
-  on_failure do
-    Order.find(order_id).destroy
-  end
+  on_failure :destroy_order, order_id: order_id
 end
 ```
 

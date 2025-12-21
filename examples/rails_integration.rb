@@ -24,6 +24,19 @@ Shikibu.app.register ShippingWorkflow
 # Shikibu.app.start
 =end
 
+# config/initializers/shikibu_compensations.rb
+# =============================================
+=begin
+# Register compensation functions at startup
+Shikibu.register_compensation(:cancel_inventory_reservation) do |_ctx, order_id:|
+  Inventory.cancel_reservation(order_id)
+end
+
+Shikibu.register_compensation(:refund_payment) do |_ctx, payment_id:|
+  PaymentGateway.refund(payment_id)
+end
+=end
+
 # app/workflows/order_saga.rb
 # ============================
 =begin
@@ -40,13 +53,13 @@ class OrderSaga < Shikibu::Workflow
       end
       { reserved: true }
     end
-    on_failure { Inventory.cancel_reservation(order_id) }
+    on_failure :cancel_inventory_reservation, order_id: order_id
 
     # Process payment
     payment = activity :process_payment do
       PaymentGateway.charge(order.user.payment_method, amount)
     end
-    on_failure { PaymentGateway.refund(payment[:id]) }
+    on_failure :refund_payment, payment_id: payment[:id]
 
     # Wait for confirmation event (with timeout)
     confirmation = wait_event 'order.confirmed', timeout: 3600

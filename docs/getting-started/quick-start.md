@@ -9,6 +9,11 @@ Create a simple order processing workflow:
 ```ruby
 require 'shikibu'
 
+# Register compensation functions (called when workflow fails)
+Shikibu.register_compensation(:refund_payment) do |_ctx, order_id:|
+  PaymentService.refund(order_id)
+end
+
 # Define a workflow by inheriting from Shikibu::Workflow
 class OrderWorkflow < Shikibu::Workflow
   workflow_name 'order_workflow'
@@ -20,7 +25,7 @@ class OrderWorkflow < Shikibu::Workflow
     end
 
     # Register compensation for rollback on failure
-    on_failure { PaymentService.refund(order_id) }
+    on_failure :refund_payment, order_id: order_id
 
     # Continue with more activities
     shipping = activity :create_shipping do
@@ -110,21 +115,31 @@ end
 
 ## Adding Compensation (Saga Pattern)
 
-Use `on_failure` to register rollback actions:
+Register compensation functions and use `on_failure` to register rollback actions:
 
 ```ruby
+# Register compensations at startup
+Shikibu.register_compensation(:refund_payment) do |_ctx, order_id:|
+  PaymentService.refund(order_id)
+end
+
+Shikibu.register_compensation(:release_inventory) do |_ctx, order_id:|
+  InventoryService.release(order_id)
+end
+
+# In your workflow
 def execute(order_id:, amount:)
   # Step 1: Charge payment
   activity :charge_payment do
     PaymentService.charge(order_id, amount)
   end
-  on_failure { PaymentService.refund(order_id) }
+  on_failure :refund_payment, order_id: order_id
 
   # Step 2: Reserve inventory
   activity :reserve_inventory do
     InventoryService.reserve(order_id)
   end
-  on_failure { InventoryService.release(order_id) }
+  on_failure :release_inventory, order_id: order_id
 
   # Step 3: Create shipping (might fail)
   activity :create_shipping do
