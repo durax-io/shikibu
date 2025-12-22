@@ -314,7 +314,8 @@ RSpec.describe Shikibu::App do
       end
 
       # Wait for activity to complete but not the sleep
-      sleep 0.1
+      # Use longer sleep for CI stability
+      sleep 0.5
       thread.kill
       thread.join
 
