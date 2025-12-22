@@ -1,0 +1,277 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Cross-language channel communication test CLI for Shikibu (Ruby).
+# This tool is compatible with Romancy (Go) crosstest for interoperability testing.
+#
+# Usage:
+#   # Subscriber mode (wait for message)
+#   ruby bin/crosstest --db=/tmp/cross_test.db --channel=test --mode=subscriber --timeout=30
+#
+#   # Publisher mode (send a test message)
+#   ruby bin/crosstest --db=/tmp/cross_test.db --channel=test --mode=publisher --message="Hello from Ruby!"
+#
+#   # Send-to mode (direct messaging)
+#   ruby bin/crosstest --db=/tmp/cross_test.db --mode=send-to --channel=test \
+#     --target-instance=<INSTANCE_ID> --message="Direct message"
+
+require 'optparse'
+require 'json'
+
+# Add lib to load path
+$LOAD_PATH.unshift(File.expand_path('../lib', __dir__))
+require 'shikibu'
+
+# CLI options
+options = {
+  db: nil,
+  channel: 'cross-test',
+  mode: nil,
+  channel_mode: 'broadcast',
+  timeout: 30,
+  message: 'Hello from Ruby!',
+  data: nil,
+  metadata: nil,
+  target_instance: nil,
+  worker_id: 'ruby-crosstest-worker'
+}
+
+OptionParser.new do |opts|
+  opts.banner = 'Usage: crosstest [options]'
+
+  opts.on('--db PATH', 'SQLite database path (required)') do |v|
+    options[:db] = v
+  end
+
+  opts.on('--channel NAME', 'Channel name (default: cross-test)') do |v|
+    options[:channel] = v
+  end
+
+  opts.on('--mode MODE', 'Mode: subscriber, publisher, or send-to (required)') do |v|
+    options[:mode] = v
+  end
+
+  opts.on('--channel-mode MODE', 'Channel mode: broadcast, competing, or direct (default: broadcast)') do |v|
+    options[:channel_mode] = v
+  end
+
+  opts.on('--timeout SECONDS', Integer, 'Timeout in seconds for subscriber mode (default: 30)') do |v|
+    options[:timeout] = v
+  end
+
+  opts.on('--message TEXT', 'Message text for publisher/send-to mode') do |v|
+    options[:message] = v
+  end
+
+  opts.on('--data JSON', 'Additional JSON data for publisher/send-to mode') do |v|
+    options[:data] = JSON.parse(v)
+  end
+
+  opts.on('--metadata JSON', 'JSON metadata for publisher/send-to mode') do |v|
+    options[:metadata] = JSON.parse(v)
+  end
+
+  opts.on('--target-instance ID', 'Target instance ID for send-to mode') do |v|
+    options[:target_instance] = v
+  end
+
+  opts.on('--worker-id ID', 'Worker ID (default: ruby-crosstest-worker)') do |v|
+    options[:worker_id] = v
+  end
+
+  opts.on('-h', '--help', 'Show this help message') do
+    puts opts
+    exit
+  end
+end.parse!
+
+# Validation
+if options[:db].nil?
+  warn 'Error: --db is required'
+  exit 1
+end
+
+unless %w[subscriber publisher send-to].include?(options[:mode])
+  warn "Error: --mode must be 'subscriber', 'publisher', or 'send-to'"
+  exit 1
+end
+
+if options[:mode] == 'send-to' && options[:target_instance].nil?
+  warn 'Error: --target-instance is required for send-to mode'
+  exit 1
+end
+
+# Workflow definitions
+
+# Subscriber workflow - waits for a message on the channel
+class CrosstestSubscriber < Shikibu::Workflow
+  workflow_name 'crosstest_subscriber'
+
+  def execute(channel:, timeout_seconds:, channel_mode:)
+    result = { received: false, message: nil, metadata: nil, error: nil }
+
+    # Convert channel_mode string to symbol
+    mode = channel_mode.to_sym
+
+    $stderr.puts "[Subscriber] Subscribing to channel '#{channel}' in #{channel_mode} mode (instance: #{instance_id})"
+    subscribe(channel, mode: mode)
+
+    $stderr.puts "[Subscriber] Waiting for message (timeout: #{timeout_seconds}s)..."
+
+    begin
+      msg = receive(channel, timeout: timeout_seconds, mode: mode)
+      $stderr.puts "[Subscriber] Received message: #{msg.data.inspect}"
+      result[:received] = true
+      result[:message] = msg.data
+      result[:metadata] = msg.metadata
+    rescue Shikibu::MessageTimeoutError
+      result[:error] = 'timeout'
+    rescue StandardError => e
+      result[:error] = "receive failed: #{e.message}"
+    end
+
+    result
+  end
+end
+
+# Publisher workflow - sends a message to the channel
+class CrosstestPublisher < Shikibu::Workflow
+  workflow_name 'crosstest_publisher'
+
+  def execute(channel:, text:, data:, metadata:)
+    result = { published: false, error: nil }
+
+    # Build message with compatible format (ISO8601 timestamp string)
+    message = {
+      text: text,
+      timestamp: Time.now.utc.iso8601,
+      data: data
+    }
+
+    $stderr.puts "[Publisher] Publishing message to channel '#{channel}': #{text}"
+
+    begin
+      publish(channel, message, metadata: metadata)
+      $stderr.puts '[Publisher] Message published successfully'
+      result[:published] = true
+    rescue StandardError => e
+      result[:error] = "publish failed: #{e.message}"
+    end
+
+    result
+  end
+end
+
+# SendTo workflow - sends a direct message to a specific instance
+class CrosstestSendTo < Shikibu::Workflow
+  workflow_name 'crosstest_send_to'
+
+  def execute(target_instance_id:, channel:, text:, data:, metadata:)
+    result = { sent: false, error: nil }
+
+    # Build message with compatible format (ISO8601 timestamp string)
+    message = {
+      text: text,
+      timestamp: Time.now.utc.iso8601,
+      data: data
+    }
+
+    $stderr.puts "[SendTo] Sending direct message to instance '#{target_instance_id}' on channel '#{channel}': #{text}"
+
+    begin
+      send_to(target_instance_id, channel, message, metadata: metadata)
+      $stderr.puts '[SendTo] Message sent successfully'
+      result[:sent] = true
+    rescue StandardError => e
+      result[:error] = "send_to failed: #{e.message}"
+    end
+
+    result
+  end
+end
+
+# Helper to wait for workflow completion
+def wait_for_result(app, instance_id, timeout)
+  deadline = Time.now + timeout
+  poll_interval = 0.1
+
+  while Time.now < deadline
+    result = app.get_result(instance_id)
+
+    case result[:status]
+    when Shikibu::Status::COMPLETED
+      return result[:output]
+    when Shikibu::Status::FAILED
+      raise "Workflow failed: #{result[:error]}"
+    end
+
+    sleep poll_interval
+  end
+
+  raise 'Timeout waiting for workflow completion'
+end
+
+# Main execution
+db_url = "sqlite://#{options[:db]}"
+
+app = Shikibu::App.new(
+  database_url: db_url,
+  service_name: 'crosstest-service',
+  auto_migrate: true
+)
+
+# Register workflows
+app.register(CrosstestSubscriber)
+app.register(CrosstestPublisher)
+app.register(CrosstestSendTo)
+
+# Start the app (starts background worker)
+app.start
+
+begin
+  result = case options[:mode]
+           when 'subscriber'
+             $stderr.puts 'Starting subscriber workflow...'
+             instance_id = app.start_workflow(
+               CrosstestSubscriber,
+               channel: options[:channel],
+               timeout_seconds: options[:timeout],
+               channel_mode: options[:channel_mode]
+             )
+             $stderr.puts "Subscriber instance started: #{instance_id}"
+
+             wait_for_result(app, instance_id, options[:timeout] + 10)
+
+           when 'publisher'
+             $stderr.puts 'Starting publisher workflow...'
+             instance_id = app.start_workflow(
+               CrosstestPublisher,
+               channel: options[:channel],
+               text: options[:message],
+               data: options[:data],
+               metadata: options[:metadata]
+             )
+             $stderr.puts "Publisher instance started: #{instance_id}"
+
+             wait_for_result(app, instance_id, 30)
+
+           when 'send-to'
+             $stderr.puts 'Starting send-to workflow...'
+             instance_id = app.start_workflow(
+               CrosstestSendTo,
+               target_instance_id: options[:target_instance],
+               channel: options[:channel],
+               text: options[:message],
+               data: options[:data],
+               metadata: options[:metadata]
+             )
+             $stderr.puts "Send-to instance started: #{instance_id}"
+
+             wait_for_result(app, instance_id, 30)
+           end
+
+  # Output result as JSON to stdout
+  puts JSON.pretty_generate(result)
+ensure
+  app.shutdown
+end
