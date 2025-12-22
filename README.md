@@ -198,6 +198,45 @@ end
 
 **Activity IDs**: Activities are automatically identified with IDs like `"create_user:1"` for deterministic replay.
 
+### Typed Workflows (dry-struct)
+
+Shikibu supports typed input/output with [dry-struct](https://dry-rb.org/gems/dry-struct/) for validation and type coercion:
+
+```ruby
+require 'dry-struct'
+
+module Types
+  include Dry.Types()
+end
+
+class OrderInput < Dry::Struct
+  attribute :order_id, Types::String
+  attribute :amount, Types::Coercible::Decimal
+end
+
+class OrderResult < Dry::Struct
+  attribute :order_id, Types::String
+  attribute :status, Types::String
+end
+
+class TypedOrderSaga < Shikibu::Workflow
+  workflow_name 'typed_order'
+  input OrderInput
+  output OrderResult
+
+  def execute(order)
+    # order is an OrderInput instance with validated/coerced types
+    OrderResult.new(order_id: order.order_id, status: 'completed')
+  end
+end
+
+# Run with automatic type coercion
+instance_id = app.start_workflow(TypedOrderSaga, order_id: 'ORD-123', amount: '99.99')
+result = app.get_typed_result(instance_id, TypedOrderSaga)  # Returns OrderResult
+```
+
+**Note**: `dry-struct` is an optional dependency. Add it to your Gemfile if you want typed workflows.
+
 ### Durable Execution
 
 Shikibu ensures workflow progress is never lost through **deterministic replay**:

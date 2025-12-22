@@ -162,6 +162,18 @@ module Shikibu
       }
     end
 
+    # Get workflow result with typed output deserialization
+    # @param instance_id [String] Instance ID
+    # @param workflow_class [Class] Workflow class with output type definition
+    # @return [Object, nil] Typed output or nil if no output
+    # @raise [WorkflowNotFoundError] If instance not found
+    def get_typed_result(instance_id, workflow_class)
+      result = get_result(instance_id)
+      return nil unless result[:output]
+
+      workflow_class.deserialize_output(result[:output])
+    end
+
     # Get workflow status
     # @param instance_id [String] Instance ID
     # @return [String] Status

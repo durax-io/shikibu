@@ -59,6 +59,85 @@ module Shikibu
         end
       end
 
+      # Set the input type for this workflow
+      # @param type_class [Class, nil] A Dry::Struct, Data, or duck-typed class
+      # @example
+      #   class OrderSaga < Shikibu::Workflow
+      #     input OrderInput
+      #     output OrderResult
+      #   end
+      def input(type_class = nil)
+        if type_class
+          unless TypedPayload.typed_class?(type_class)
+            raise ArgumentError, "#{type_class} must be a Dry::Struct, Data, or respond to .new and #to_h"
+          end
+
+          @input_type = type_class
+        else
+          @input_type
+        end
+      end
+
+      # Set the output type for this workflow (optional)
+      # @param type_class [Class, nil] A Dry::Struct, Data, or duck-typed class
+      def output(type_class = nil)
+        if type_class
+          unless TypedPayload.typed_class?(type_class)
+            raise ArgumentError, "#{type_class} must be a Dry::Struct, Data, or respond to .new and #to_h"
+          end
+
+          @output_type = type_class
+        else
+          @output_type
+        end
+      end
+
+      # Check if this workflow has typed input
+      # @return [Boolean]
+      def typed_input?
+        !@input_type.nil?
+      end
+
+      # Check if this workflow has typed output
+      # @return [Boolean]
+      def typed_output?
+        !@output_type.nil?
+      end
+
+      # Serialize input for storage
+      # @param input_value [Object] Input to serialize
+      # @return [Hash] Serialized hash
+      def serialize_input(input_value)
+        TypedPayload.to_h(input_value)
+      end
+
+      # Deserialize input from storage
+      # @param data [Hash] Stored data
+      # @return [Object] Typed input or hash
+      def deserialize_input(data)
+        return data unless typed_input?
+        return data unless data.is_a?(Hash)
+
+        TypedPayload.from_h(data, @input_type)
+      end
+
+      # Serialize output for storage
+      # @param output_value [Object] Output to serialize
+      # @return [Hash, Object] Serialized output
+      def serialize_output(output_value)
+        TypedPayload.to_h(output_value)
+      end
+
+      # Deserialize output from storage
+      # @param data [Object] Stored data
+      # @return [Object] Typed output or original data
+      def deserialize_output(data)
+        return data unless typed_output?
+        return data unless data.is_a?(Hash)
+
+        TypedPayload.from_h(data, @output_type)
+      end
+
       # Get the source hash for this workflow
       def source_hash
         @source_hash ||= begin
@@ -130,9 +209,15 @@ module Shikibu
     # Execute an activity with automatic retry and history tracking
     # @param name [Symbol, String] Activity name
     # @param retry_policy [RetryPolicy] Retry policy
+    # @param returns [Class, nil] Return type class for type restoration during replay
     # @param block [Proc] Activity logic
     # @return [Object] Activity result
-    def activity(name, retry_policy: nil, &)
+    # @raise [ArgumentError] If returns is not a valid typed class
+    def activity(name, retry_policy: nil, returns: nil, &)
+      if returns && !TypedPayload.typed_class?(returns)
+        raise ArgumentError, "returns: must be a typed class (Dry::Struct, Data, or duck-typed), got #{returns.inspect}"
+      end
+
       activity_id = ctx.generate_activity_id(name.to_s)
       ctx.current_activity_id = activity_id
 
@@ -141,7 +226,17 @@ module Shikibu
         cached = ctx.get_cached_result(activity_id)
         handle_cached_result(activity_id, cached)
         ctx.record_last_activity_id(activity_id)
-        return cached[:result] if cached[:event_type] == EventType::ACTIVITY_COMPLETED
+
+        if cached[:event_type] == EventType::ACTIVITY_COMPLETED
+          result = cached[:result]
+
+          # Restore type if specified
+          if returns && TypedPayload.typed_class?(returns) && result.is_a?(Hash)
+            result = TypedPayload.from_h(result, returns)
+          end
+
+          return result
+        end
 
         # Re-raise cached error
         raise reconstruct_error(cached)

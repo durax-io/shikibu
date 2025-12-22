@@ -155,6 +155,77 @@ result = Shikibu.result(instance_id)
 # => { order_id: '123', total: 99.99, completed_at: '2025-01-01T00:00:00Z' }
 ```
 
+### Typed Workflows (dry-struct)
+
+For type validation and coercion, use [dry-struct](https://dry-rb.org/gems/dry-struct/):
+
+```ruby
+require 'dry-struct'
+
+module Types
+  include Dry.Types()
+end
+
+class OrderInput < Dry::Struct
+  attribute :order_id, Types::String
+  attribute :amount, Types::Coercible::Decimal
+  attribute :quantity, Types::Coercible::Integer.default(1)
+end
+
+class OrderResult < Dry::Struct
+  attribute :order_id, Types::String
+  attribute :status, Types::String
+  attribute :total, Types::Coercible::Decimal
+end
+
+class TypedOrderWorkflow < Shikibu::Workflow
+  workflow_name 'typed_order'
+  input OrderInput    # Declare input type
+  output OrderResult  # Declare output type (optional)
+
+  def execute(order)
+    # order is an OrderInput instance (not keyword args)
+    total = order.amount * order.quantity
+
+    OrderResult.new(
+      order_id: order.order_id,
+      status: 'completed',
+      total: total
+    )
+  end
+end
+```
+
+Start and retrieve typed results:
+
+```ruby
+# String '99.99' is coerced to BigDecimal
+instance_id = app.start_workflow(TypedOrderWorkflow,
+  order_id: 'ORD-123',
+  amount: '99.99',
+  quantity: 2
+)
+
+# Get typed result directly
+output = app.get_typed_result(instance_id, TypedOrderWorkflow)
+output.total  # => BigDecimal('199.98')
+```
+
+Activity results can also be typed:
+
+```ruby
+def execute(order)
+  payment = activity :process_payment, returns: PaymentResult do
+    PaymentResult.new(payment_id: 'PAY-123', status: 'completed')
+  end
+
+  # payment is PaymentResult even during replay
+  payment.payment_id
+end
+```
+
+**Note**: `dry-struct` is optional. Add `gem 'dry-struct'` to your Gemfile to use typed workflows.
+
 ## Workflow Context
 
 Access runtime information via `ctx`:

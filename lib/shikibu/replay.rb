@@ -14,9 +14,12 @@ module Shikibu
     # Start a new workflow instance
     # @param workflow_class [Class] Workflow class
     # @param instance_id [String] Instance ID
-    # @param input [Hash] Input parameters
+    # @param input [Hash, Object] Input parameters (Hash for untyped, typed object for typed workflows)
     # @return [Object, nil] Workflow result or nil if suspended
     def start_workflow(workflow_class, instance_id:, **input)
+      # Serialize input for storage (handles typed inputs)
+      serialized_input = workflow_class.serialize_input(input)
+
       # Save workflow definition
       storage.save_workflow_definition(
         workflow_name: workflow_class.workflow_name,
@@ -30,12 +33,12 @@ module Shikibu
         workflow_name: workflow_class.workflow_name,
         source_hash: workflow_class.source_hash,
         owner_service: 'default',
-        input_data: input,
+        input_data: serialized_input,
         status: Status::RUNNING
       )
 
       # Execute the workflow
-      execute_workflow(instance_id, workflow_class, input, replaying: false)
+      execute_workflow(instance_id, workflow_class, serialized_input, replaying: false)
     end
 
     # Resume a workflow from its current state
@@ -197,12 +200,22 @@ module Shikibu
         workflow.instance_variable_set(:@pending_compensations, [])
         workflow.context = ctx
 
-        # Symbolize input keys
-        symbolized_input = symbolize_keys(input)
-        result = workflow.execute(**symbolized_input)
+        # Handle typed vs untyped input
+        result = if workflow_class.typed_input?
+                   # Typed workflow: deserialize and pass single object
+                   typed_input = workflow_class.deserialize_input(input)
+                   workflow.execute(typed_input)
+                 else
+                   # Legacy: symbolize and spread as keyword args
+                   symbolized_input = symbolize_keys(input)
+                   workflow.execute(**symbolized_input)
+                 end
+
+        # Serialize output
+        serialized_output = workflow_class.serialize_output(result)
 
         # Mark completed
-        storage.update_instance_status(instance_id, Status::COMPLETED, output_data: result)
+        storage.update_instance_status(instance_id, Status::COMPLETED, output_data: serialized_output)
         storage.clear_compensations(instance_id)
 
         # Cleanup direct subscriptions
