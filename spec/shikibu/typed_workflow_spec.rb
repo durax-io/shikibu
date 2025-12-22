@@ -7,71 +7,71 @@ module Types
   include Dry.Types()
 end
 
-RSpec.describe 'Typed Workflow' do
-  # Define typed input/output structs
-  class OrderInput < Dry::Struct
-    attribute :order_id, Types::String
-    attribute :amount, Types::Coercible::Decimal
-    attribute :quantity, Types::Coercible::Integer.default(1)
-  end
+# Define typed input/output structs (outside RSpec block to avoid Lint/ConstantDefinitionInBlock)
+class OrderInput < Dry::Struct
+  attribute :order_id, Types::String
+  attribute :amount, Types::Coercible::Decimal
+  attribute :quantity, Types::Coercible::Integer.default(1)
+end
 
-  class OrderResult < Dry::Struct
-    attribute :order_id, Types::String
-    attribute :status, Types::String
-    attribute :total, Types::Coercible::Decimal
-  end
+class OrderResult < Dry::Struct
+  attribute :order_id, Types::String
+  attribute :status, Types::String
+  attribute :total, Types::Coercible::Decimal
+end
 
-  class PaymentResult < Dry::Struct
-    attribute :payment_id, Types::String
-    attribute :status, Types::String
-    attribute :charged_amount, Types::Coercible::Decimal
-  end
+class PaymentResult < Dry::Struct
+  attribute :payment_id, Types::String
+  attribute :status, Types::String
+  attribute :charged_amount, Types::Coercible::Decimal
+end
 
-  # Typed workflow
-  class TypedOrderWorkflow < Shikibu::Workflow
-    workflow_name 'typed_order'
-    input OrderInput
-    output OrderResult
+# Typed workflow
+class TypedOrderWorkflow < Shikibu::Workflow
+  workflow_name 'typed_order'
+  input OrderInput
+  output OrderResult
 
-    def execute(order)
-      # order is an OrderInput instance
-      total = order.amount * order.quantity
+  def execute(order)
+    # order is an OrderInput instance
+    total = order.amount * order.quantity
 
-      # Activity with typed return
-      payment = activity :process_payment, returns: PaymentResult do
-        PaymentResult.new(
-          payment_id: "PAY-#{order.order_id}",
-          status: 'completed',
-          charged_amount: total
-        )
-      end
-
-      # Activity without typed return (backward compatible)
-      _confirmation = activity :send_confirmation do
-        { email_sent: true, payment_id: payment.payment_id }
-      end
-
-      OrderResult.new(
-        order_id: order.order_id,
-        status: payment.status,
-        total: total
+    # Activity with typed return
+    payment = activity :process_payment, returns: PaymentResult do
+      PaymentResult.new(
+        payment_id: "PAY-#{order.order_id}",
+        status: 'completed',
+        charged_amount: total
       )
     end
-  end
 
-  # Legacy untyped workflow (backward compatibility)
-  class LegacyWorkflow < Shikibu::Workflow
-    workflow_name 'legacy'
-
-    def execute(name:, value:)
-      result = activity :process do
-        { processed: true, name: name, value: value }
-      end
-
-      { status: 'completed', result: result }
+    # Activity without typed return (backward compatible)
+    _confirmation = activity :send_confirmation do
+      { email_sent: true, payment_id: payment.payment_id }
     end
-  end
 
+    OrderResult.new(
+      order_id: order.order_id,
+      status: payment.status,
+      total: total
+    )
+  end
+end
+
+# Legacy untyped workflow (backward compatibility)
+class LegacyWorkflow < Shikibu::Workflow
+  workflow_name 'legacy'
+
+  def execute(name:, value:)
+    result = activity :process do
+      { processed: true, name: name, value: value }
+    end
+
+    { status: 'completed', result: result }
+  end
+end
+
+RSpec.describe 'Typed Workflow' do
   let(:database_url) { 'sqlite::memory:' }
   let(:app) do
     Shikibu::App.new(

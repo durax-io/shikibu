@@ -7,31 +7,31 @@ module Types
   include Dry.Types()
 end
 
+# Test structs (defined outside RSpec block to avoid Lint/ConstantDefinitionInBlock)
+class TestAddress < Dry::Struct
+  attribute :street, Types::String
+  attribute :city, Types::String
+  attribute :zip, Types::String.optional
+end
+
+class TestLineItem < Dry::Struct
+  attribute :sku, Types::String
+  attribute :name, Types::String
+  attribute :quantity, Types::Coercible::Integer
+  attribute :price, Types::Coercible::Decimal
+end
+
+class TestOrderInput < Dry::Struct
+  attribute :order_id, Types::String
+  attribute :amount, Types::Coercible::Decimal
+  attribute :address, TestAddress
+  attribute :items, Types::Array.of(TestLineItem)
+end
+
+# Data class (Ruby 3.2+)
+TestDataPoint = Data.define(:x, :y, :label)
+
 RSpec.describe Shikibu::TypedPayload do
-  # Test structs
-  class TestAddress < Dry::Struct
-    attribute :street, Types::String
-    attribute :city, Types::String
-    attribute :zip, Types::String.optional
-  end
-
-  class TestLineItem < Dry::Struct
-    attribute :sku, Types::String
-    attribute :name, Types::String
-    attribute :quantity, Types::Coercible::Integer
-    attribute :price, Types::Coercible::Decimal
-  end
-
-  class TestOrderInput < Dry::Struct
-    attribute :order_id, Types::String
-    attribute :amount, Types::Coercible::Decimal
-    attribute :address, TestAddress
-    attribute :items, Types::Array.of(TestLineItem)
-  end
-
-  # Data class (Ruby 3.2+)
-  TestDataPoint = Data.define(:x, :y, :label)
-
   describe '.dry_struct_available?' do
     it 'returns true when dry-struct is available' do
       expect(described_class.dry_struct_available?).to be true
