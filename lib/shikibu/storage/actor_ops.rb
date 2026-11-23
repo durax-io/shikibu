@@ -99,6 +99,28 @@ module Shikibu
       end
 
       # True if a non-expired grant exists for (kind, target, secret_hash).
+
+      # Store data under its content hash (idempotent CAS write).
+      def put_blob(hash, data, created_by: nil)
+        if @db.database_type == :postgres
+          @db[:payload_blobs].insert_conflict(target: :hash).insert(
+            hash: hash, data: Sequel.blob(data), size_bytes: data.bytesize,
+            created_by: created_by, created_at: current_timestamp
+          )
+        else
+          @db[:payload_blobs].insert_ignore.insert(
+            hash: hash, data: Sequel.blob(data), size_bytes: data.bytesize,
+            created_by: created_by, created_at: current_timestamp
+          )
+        end
+      end
+
+      # Return the blob for hash (nil if absent).
+      def get_blob(hash)
+        row = @db[:payload_blobs].where(hash: hash).first
+        row && row[:data]
+      end
+
       def check_capability(kind, target, secret_hash)
         row = @db[:actor_capabilities]
               .where(kind: kind, target: target, secret_hash: secret_hash)
