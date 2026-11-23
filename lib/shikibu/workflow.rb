@@ -319,8 +319,8 @@ module Shikibu
       ctx.publish(channel, data, metadata: metadata)
     end
 
-    def send_to(target_instance_id, channel, data)
-      ctx.send_to(target_instance_id, channel, data)
+    def send_to(target_instance_id, channel, data, metadata: nil)
+      ctx.send_to(target_instance_id, channel, data, metadata: metadata)
     end
 
     def recur(**new_input)
@@ -380,6 +380,7 @@ module Shikibu
 
         # Record successful compensation (Romancy/Edda compatible format)
         ctx.storage.append_history(
+          lock_id: ctx.lock_id,
           instance_id: ctx.instance_id,
           activity_id: "compensation:#{compensation_id || comp[:activity_id]}",
           event_type: EventType::COMPENSATION_EXECUTED,
@@ -393,6 +394,7 @@ module Shikibu
     rescue StandardError => e
       # Record failed compensation but continue with others (outside transaction)
       ctx.storage.append_history(
+        lock_id: ctx.lock_id,
         instance_id: ctx.instance_id,
         activity_id: "compensation:#{compensation_id || comp[:activity_id]}",
         event_type: EventType::COMPENSATION_FAILED,
@@ -403,6 +405,17 @@ module Shikibu
           error_type: e.class.name,
           error_message: e.message
         }
+      )
+    end
+
+    # Record a completed activity in history, fenced by the lock epoch
+    def record_activity_completed(ctx, activity_id, event_data:)
+      ctx.storage.append_history(
+        lock_id: ctx.lock_id,
+        instance_id: ctx.instance_id,
+        activity_id: activity_id,
+        event_type: EventType::ACTIVITY_COMPLETED,
+        event_data: event_data
       )
     end
 
@@ -423,10 +436,8 @@ module Shikibu
             res = block.call
 
             # Record successful result (atomic with activity execution)
-            ctx.storage.append_history(
-              instance_id: ctx.instance_id,
-              activity_id: activity_id,
-              event_type: EventType::ACTIVITY_COMPLETED,
+            record_activity_completed(
+              ctx, activity_id,
               event_data: { result: res }
             )
 
@@ -450,6 +461,7 @@ module Shikibu
           unless retry_policy.retryable?(e) && retry_policy.should_retry?(attempt, started_at)
             # Record failure
             ctx.storage.append_history(
+              lock_id: ctx.lock_id,
               instance_id: ctx.instance_id,
               activity_id: activity_id,
               event_type: EventType::ACTIVITY_FAILED,

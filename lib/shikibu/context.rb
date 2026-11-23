@@ -4,14 +4,14 @@ module Shikibu
   # Context object passed to workflow execution
   # Provides access to workflow state, history, and operations
   class WorkflowContext
-    attr_reader :instance_id, :workflow_name, :worker_id, :storage, :hooks, :last_activity_id
+    attr_reader :instance_id, :workflow_name, :worker_id, :lock_id, :storage, :hooks, :last_activity_id
     attr_accessor :current_activity_id
 
     def initialize(
       instance_id:,
       workflow_name:,
       worker_id:,
-      storage:,
+      storage:, lock_id: nil,
       hooks: nil,
       history_cache: {},
       replaying: false
@@ -19,6 +19,9 @@ module Shikibu
       @instance_id = instance_id
       @workflow_name = workflow_name
       @worker_id = worker_id
+      # Epoch-bearing lock identity; fenced storage writes use this when set.
+      # nil means unfenced (e.g. standalone/test contexts holding no lock).
+      @lock_id = lock_id
       @storage = storage
       @hooks = hooks
       @history_cache = history_cache

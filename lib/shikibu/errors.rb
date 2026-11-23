@@ -70,6 +70,13 @@ module Shikibu
     end
   end
 
+  # Raised when a fenced write detects the lock epoch is no longer held
+  class LockLostError < Error
+    def initialize(instance_id)
+      super("Lock lost for instance #{instance_id}")
+    end
+  end
+
   # Raised when a lock cannot be acquired
   class LockNotAcquiredError < Error
     attr_reader :instance_id

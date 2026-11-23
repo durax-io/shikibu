@@ -57,13 +57,21 @@ module Shikibu
 
     private
 
+    # Generate an epoch-bearing lock-holder identity (worker_id#<random>).
+    # A lease lost and re-acquired by the same worker is a different holder;
+    # locked_by equality checks then act as fencing tokens.
+    def new_lock_identity(worker_id)
+      "#{worker_id}##{SecureRandom.hex(8)}"
+    end
+
     # Resume workflows that are in 'running' status but not locked
     def run_workflow_resumption
       consecutive_empty = 0
 
       while @running
         begin
-          workflows = storage.find_resumable_workflows(limit: 10)
+          lock_id = new_lock_identity(worker_id)
+          workflows = storage.claim_resumable_workflows(worker_id: lock_id, limit: 10)
 
           if workflows.empty?
             consecutive_empty += 1
@@ -168,6 +176,16 @@ module Shikibu
     def run_stale_lock_cleanup
       while @running && @is_leader
         begin
+          # Backstop: requeue channel waits stranded by the residual
+          # missed-wakeup race (publisher scan ran before the wait
+          # registration committed).
+          begin
+            requeued = storage.requeue_channel_waits_with_pending
+            warn "[Shikibu::Worker] Requeued #{requeued} channel wait(s) with pending messages" if requeued.positive?
+          rescue StandardError => e
+            log_error('requeue_channel_waits', e)
+          end
+
           stale = storage.find_stale_locked_workflows(stale_threshold_seconds: 300)
 
           stale.each do |wf|

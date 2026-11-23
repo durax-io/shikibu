@@ -3,11 +3,14 @@
 require 'sequel'
 require 'json'
 require 'securerandom'
+require_relative 'channel_ops'
 
 module Shikibu
   module Storage
     # Sequel-based storage implementation
     class SequelStorage
+      include ChannelOps
+
       attr_reader :db
       attr_accessor :notify_enabled
 
@@ -142,7 +145,8 @@ module Shikibu
         deserialize_instance(row)
       end
 
-      def update_instance_status(instance_id, status, output_data: nil, current_activity_id: nil)
+      def update_instance_status(instance_id, status, output_data: nil, current_activity_id: nil,
+                                 lock_id: nil)
         updates = {
           status: status,
           updated_at: current_timestamp
@@ -150,9 +154,10 @@ module Shikibu
         updates[:output_data] = serialize_json(output_data) if output_data
         updates[:current_activity_id] = current_activity_id if current_activity_id
 
-        @db[:workflow_instances]
-          .where(instance_id: instance_id)
-          .update(updates)
+        dataset = @db[:workflow_instances].where(instance_id: instance_id)
+        dataset = dataset.where(locked_by: lock_id) if lock_id
+        changed = dataset.update(updates)
+        raise LockLostError, instance_id if lock_id && changed.zero?
       end
 
       def list_instances(limit: 100, offset: 0, status_filter: nil, workflow_name: nil)
@@ -175,6 +180,35 @@ module Shikibu
           .map(&:to_h)
       end
 
+      # Atomically claim resumable workflows (status='running', unlocked):
+      # select candidates under FOR UPDATE SKIP LOCKED (Postgres/MySQL) then
+      # stamp the caller's lock identity, in one transaction. Returned rows
+      # are already locked by worker_id.
+      def claim_resumable_workflows(worker_id:, limit: 10, timeout: DEFAULT_LOCK_TIMEOUT)
+        now = current_timestamp
+        expires = now + timeout
+
+        @db.transaction do
+          dataset = @db[:workflow_instances]
+                    .where(status: Status::RUNNING)
+                    .where(locked_by: nil)
+                    .where(framework: FRAMEWORK)
+                    .order(:updated_at)
+                    .limit(limit)
+          dataset = dataset.for_update.skip_locked unless @db.database_type == :sqlite
+
+          rows = dataset.select(:instance_id, :workflow_name, :source_hash).all
+          return [] if rows.empty?
+
+          ids = rows.map { |r| r[:instance_id] }
+          @db[:workflow_instances]
+            .where(instance_id: ids)
+            .update(locked_by: worker_id, locked_at: now, lock_expires_at: expires, updated_at: now)
+
+          rows.map(&:to_h)
+        end
+      end
+
       def find_stale_locked_workflows(stale_threshold_seconds: 300)
         threshold = Time.now - stale_threshold_seconds
         @db[:workflow_instances]
@@ -193,52 +227,25 @@ module Shikibu
         now = Time.now
         expires_at = now + timeout
 
-        if supports_skip_locked?
-          # PostgreSQL/MySQL: Use SELECT FOR UPDATE SKIP LOCKED
-          # This prevents blocking when another worker holds the lock
-          @db.transaction do
-            row = @db[:workflow_instances]
-                  .where(instance_id: instance_id)
-                  .for_update
-                  .skip_locked
-                  .first
-
-            # Row is locked by another transaction, skip
-            return false unless row
-
-            # Check if lock is available (not locked or expired)
-            return false if row[:locked_by] && row[:lock_expires_at] && row[:lock_expires_at] > now
-
-            @db[:workflow_instances]
-              .where(instance_id: instance_id)
-              .update(
-                locked_by: worker_id,
-                locked_at: now,
-                lock_expires_at: expires_at,
-                lock_timeout_seconds: timeout
-              )
-
-            true
-          end
-        else
-          # SQLite: Use atomic UPDATE (table-level locking)
-          affected = @db[:workflow_instances]
-                     .where(instance_id: instance_id)
-                     .where(
-                       Sequel.|(
-                         { locked_by: nil },
-                         Sequel.lit('lock_expires_at < ?', now)
-                       )
+        # Single conditional UPDATE: claim the row only when it is unlocked
+        # or its lease has expired. Atomic on all dialects — no SELECT FOR
+        # UPDATE needed, and it cannot block on another claimant's row lock.
+        affected = @db[:workflow_instances]
+                   .where(instance_id: instance_id)
+                   .where(
+                     Sequel.|(
+                       { locked_by: nil },
+                       Sequel.lit('lock_expires_at < ?', now)
                      )
-                     .update(
-                       locked_by: worker_id,
-                       locked_at: now,
-                       lock_expires_at: expires_at,
-                       lock_timeout_seconds: timeout
-                     )
+                   )
+                   .update(
+                     locked_by: worker_id,
+                     locked_at: now,
+                     lock_expires_at: expires_at,
+                     lock_timeout_seconds: timeout
+                   )
 
-          affected.positive?
-        end
+        affected.positive?
       end
 
       def release_lock(instance_id, worker_id)
@@ -283,7 +290,17 @@ module Shikibu
       # Workflow History
       # ============================================
 
-      def append_history(instance_id:, activity_id:, event_type:, event_data:, data_type: DataType::JSON)
+      def append_history(instance_id:, activity_id:, event_type:, event_data:, data_type: DataType::JSON,
+                         lock_id: nil)
+        if lock_id
+          # Fenced write: prove we still hold this lock epoch before the row
+          # becomes visible.
+          changed = @db[:workflow_instances]
+                    .where(instance_id: instance_id, locked_by: lock_id)
+                    .update(updated_at: current_timestamp)
+          raise LockLostError, instance_id if changed.zero?
+        end
+
         if data_type == DataType::BINARY
           @db[:workflow_history].insert(
             instance_id: instance_id,
@@ -417,42 +434,6 @@ module Shikibu
       # Channel Messages
       # ============================================
 
-      def publish_message(channel:, data:, metadata: nil, data_type: DataType::JSON)
-        message_id = SecureRandom.uuid
-
-        if data_type == DataType::BINARY
-          @db[:channel_messages].insert(
-            channel: channel,
-            message_id: message_id,
-            data_type: data_type,
-            data_binary: Sequel.blob(data),
-            metadata: metadata ? serialize_json(metadata) : nil,
-            published_at: current_timestamp
-          )
-        else
-          @db[:channel_messages].insert(
-            channel: channel,
-            message_id: message_id,
-            data_type: data_type,
-            data: serialize_json(data),
-            metadata: metadata ? serialize_json(metadata) : nil,
-            published_at: current_timestamp
-          )
-        end
-
-        # Send NOTIFY for new message (deferred if in transaction)
-        notify_payload = { ch: channel, msg_id: message_id }
-        if in_transaction?
-          register_post_commit_callback do
-            send_notify(Notify::Channel::CHANNEL_MESSAGE, notify_payload)
-          end
-        else
-          send_notify(Notify::Channel::CHANNEL_MESSAGE, notify_payload)
-        end
-
-        message_id
-      end
-
       def subscribe_to_channel(instance_id:, channel:, mode:, activity_id: nil, timeout_at: nil)
         if mysql?
           @db[:channel_subscriptions].on_duplicate_key_update(
@@ -522,87 +503,6 @@ module Shikibu
           .map(&:to_h)
       end
 
-      def claim_message(message_id:, instance_id:)
-        @db[:channel_message_claims].insert(
-          message_id: message_id,
-          instance_id: instance_id,
-          claimed_at: current_timestamp
-        )
-        true
-      rescue Sequel::UniqueConstraintViolation
-        false
-      end
-
-      def get_next_message(channel:, mode:, instance_id:, cursor_id: nil)
-        case mode
-        when ChannelMode::COMPETING
-          get_next_competing_message(channel, instance_id)
-        when ChannelMode::BROADCAST
-          get_next_broadcast_message(channel, instance_id, cursor_id)
-        end
-      end
-
-      # Deliver a channel message directly to a specific workflow instance
-      # Used for Point-to-Point delivery (e.g., shikibuinstanceid targeting)
-      # @param instance_id [String] Target workflow instance ID
-      # @param channel [String] Channel name (event type)
-      # @param message_id [String] Message ID
-      # @param data [Object] Message data
-      # @param metadata [Hash] Message metadata
-      # @param worker_id [String] Worker ID for locking
-      # @return [Hash, nil] Delivery result or nil if delivery failed
-      def deliver_channel_message(instance_id:, channel:, message_id:, data:, metadata:, worker_id:)
-        # Try to acquire lock on the workflow instance
-        return nil unless try_acquire_lock(instance_id, worker_id)
-
-        begin
-          result = @db.transaction do
-            # Find waiting subscription for this channel
-            sub = @db[:channel_subscriptions]
-                  .where(instance_id: instance_id, channel: channel)
-                  .where { Sequel.~(activity_id: nil) }
-                  .first
-
-            # No waiting subscription found
-            next nil unless sub
-
-            activity_id = sub[:activity_id]
-
-            # Record message received in history (for deterministic replay)
-            append_history(
-              instance_id: instance_id,
-              activity_id: activity_id,
-              event_type: EventType::CHANNEL_MESSAGE_RECEIVED,
-              event_data: {
-                channel: channel,
-                message_id: message_id,
-                data: data,
-                metadata: metadata,
-                published_at: Time.now.iso8601
-              }
-            )
-
-            # Clear activity_id from subscription (no longer waiting)
-            @db[:channel_subscriptions]
-              .where(instance_id: instance_id, channel: channel)
-              .update(activity_id: nil, timeout_at: nil)
-
-            # Update workflow instance status to running
-            update_instance_status(instance_id, Status::RUNNING)
-
-            { instance_id: instance_id, activity_id: activity_id }
-          end
-
-          # Send NOTIFY for workflow resumable (outside transaction for PostgreSQL)
-          send_notify(Notify::Channel::WORKFLOW_RESUMABLE, { wf_id: instance_id }) if result
-
-          result
-        ensure
-          # Always release the lock
-          release_lock(instance_id, worker_id)
-        end
-      end
-
       # ============================================
       # Outbox
       # ============================================
@@ -642,12 +542,21 @@ module Shikibu
       end
 
       def get_pending_outbox_events(limit: 100)
+        stale_before = current_timestamp - ChannelOps::OUTBOX_CLAIM_STALE_SECONDS
+        claimable = Sequel.|(
+          { status: [OutboxStatus::PENDING, OutboxStatus::FAILED] },
+          Sequel.&(
+            { status: OutboxStatus::PROCESSING },
+            Sequel.lit('COALESCE(claimed_at, published_at) < ?', stale_before)
+          )
+        )
+
         if supports_skip_locked?
           # PostgreSQL/MySQL: Use SELECT FOR UPDATE SKIP LOCKED
           # This allows multiple workers to fetch different events without blocking
           @db.transaction do
             rows = @db[:outbox_events]
-                   .where(status: [OutboxStatus::PENDING, OutboxStatus::FAILED])
+                   .where(claimable)
                    .order(:created_at)
                    .limit(limit)
                    .for_update
@@ -656,21 +565,31 @@ module Shikibu
 
             return [] if rows.empty?
 
-            # Mark as processing to prevent duplicate fetches
+            # Mark as processing and stamp the claim time so a crashed
+            # relayer's claim becomes reclaimable after the staleness window.
             event_ids = rows.map { |r| r[:event_id] }
             @db[:outbox_events]
               .where(event_id: event_ids)
-              .update(status: OutboxStatus::PROCESSING)
+              .update(status: OutboxStatus::PROCESSING, claimed_at: current_timestamp)
 
             rows.map { |row| deserialize_outbox_event(row) }
           end
         else
-          # SQLite: Simple query (table-level locking)
+          # SQLite: serial writes make the two statements effectively atomic
+          rows = @db[:outbox_events]
+                 .where(claimable)
+                 .order(:created_at)
+                 .limit(limit)
+                 .all
+
+          return [] if rows.empty?
+
+          event_ids = rows.map { |r| r[:event_id] }
           @db[:outbox_events]
-            .where(status: [OutboxStatus::PENDING, OutboxStatus::FAILED])
-            .order(:created_at)
-            .limit(limit)
-            .map { |row| deserialize_outbox_event(row) }
+            .where(event_id: event_ids)
+            .update(status: OutboxStatus::PROCESSING, claimed_at: current_timestamp)
+
+          rows.map { |row| deserialize_outbox_event(row) }
         end
       end
 
@@ -679,7 +598,8 @@ module Shikibu
           .where(event_id: event_id)
           .update(
             status: OutboxStatus::PUBLISHED,
-            published_at: current_timestamp
+            published_at: current_timestamp,
+            claimed_at: nil
           )
       end
 
@@ -689,7 +609,8 @@ module Shikibu
           .update(
             status: OutboxStatus::FAILED,
             last_error: error_message,
-            retry_count: Sequel[:retry_count] + 1
+            retry_count: Sequel[:retry_count] + 1,
+            claimed_at: nil
           )
       end
 
@@ -698,7 +619,8 @@ module Shikibu
           .where(event_id: event_id)
           .update(
             status: OutboxStatus::EXPIRED,
-            last_error: error_message
+            last_error: error_message,
+            claimed_at: nil
           )
       end
 
@@ -707,7 +629,8 @@ module Shikibu
           .where(event_id: event_id)
           .update(
             status: OutboxStatus::INVALID,
-            last_error: error_message
+            last_error: error_message,
+            claimed_at: nil
           )
       end
 
@@ -774,16 +697,6 @@ module Shikibu
       # @param workflow_name [String, nil] Optional workflow name
       def notify_workflow_resumable(instance_id, workflow_name = nil)
         send_notify(Notify::Channel::WORKFLOW_RESUMABLE, { wf_id: instance_id, wf_name: workflow_name })
-      end
-
-      # Cleanup old channel messages older than retention_days
-      # @param retention_days [Integer] Number of days to retain messages
-      # @return [Integer] Number of deleted messages
-      def cleanup_old_channel_messages(retention_days:)
-        cutoff_time = Time.now - (retention_days * 24 * 60 * 60)
-        @db[:channel_messages]
-          .where { published_at < cutoff_time }
-          .delete
       end
 
       private
@@ -886,45 +799,6 @@ module Shikibu
           status: row[:status],
           retry_count: row[:retry_count],
           created_at: row[:created_at]
-        }
-      end
-
-      def get_next_competing_message(channel, _instance_id)
-        # Find unclaimed message
-        row = @db[:channel_messages]
-              .left_join(:channel_message_claims, message_id: :message_id)
-              .where(Sequel[:channel_messages][:channel] => channel)
-              .where(Sequel[:channel_message_claims][:message_id] => nil)
-              .order(Sequel[:channel_messages][:published_at])
-              .select(Sequel[:channel_messages].*)
-              .first
-        deserialize_channel_message(row)
-      end
-
-      def get_next_broadcast_message(channel, _instance_id, cursor_id)
-        query = @db[:channel_messages].where(channel: channel)
-        query = query.where { id > cursor_id } if cursor_id
-        row = query.order(:id).first
-        deserialize_channel_message(row)
-      end
-
-      def deserialize_channel_message(row)
-        return nil unless row
-
-        data = if row[:data_type] == DataType::BINARY
-                 row[:data_binary]
-               else
-                 parse_json(row[:data])
-               end
-        metadata = parse_json(row[:metadata])
-
-        {
-          id: row[:id],
-          message_id: row[:message_id],
-          channel: row[:channel],
-          data: data,
-          metadata: metadata,
-          published_at: row[:published_at]
         }
       end
     end

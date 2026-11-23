@@ -158,12 +158,17 @@ module Shikibu
       end
 
       # Try to get pending message immediately
-      message = try_receive_immediate(ctx, actual_channel, mode_str)
+      message, claimed = try_receive_immediate(ctx, actual_channel, mode_str)
       if message
         # Call hook
         ctx.hooks&.on_event_received&.call(ctx.instance_id, actual_channel, message.data)
 
         record_message_received(ctx, activity_id, actual_channel, message)
+
+        # Competing/direct mode consumes the message: delete it (with the
+        # claim) once history is durable so it cannot be delivered again.
+        ctx.storage.delete_channel_message(message.id) if claimed
+
         return message
       end
 
@@ -240,7 +245,7 @@ module Shikibu
                          channel
                        end
 
-      try_receive_immediate(ctx, actual_channel, mode_str)
+      try_receive_immediate(ctx, actual_channel, mode_str).first
     end
 
     # List active subscriptions for an instance
@@ -282,21 +287,22 @@ module Shikibu
           cursor_id: cursor_id
         )
 
-        return nil unless row
+        return [nil, false] unless row
 
-        # For competing mode, try to claim
-        if mode == ChannelMode::COMPETING
+        # Competing and direct (private channel) both claim the message
+        claimed = false
+        if [ChannelMode::COMPETING, ChannelMode::DIRECT].include?(mode)
           claimed = ctx.storage.claim_message(
             message_id: row[:message_id],
             instance_id: ctx.instance_id
           )
-          return nil unless claimed
+          return [nil, false] unless claimed
         end
 
         # Update cursor for broadcast mode
         update_broadcast_cursor(ctx, channel, row[:id]) if mode == ChannelMode::BROADCAST
 
-        build_message(row)
+        [build_message(row), claimed]
       end
 
       def update_broadcast_cursor(ctx, channel, message_id)
@@ -339,6 +345,7 @@ module Shikibu
 
       def record_message_received(ctx, activity_id, channel, message)
         ctx.storage.append_history(
+          lock_id: ctx.lock_id,
           instance_id: ctx.instance_id,
           activity_id: activity_id,
           event_type: EventType::CHANNEL_MESSAGE_RECEIVED,
