@@ -186,6 +186,14 @@ module Shikibu
             log_error('requeue_channel_waits', e)
           end
 
+          # Deliver DOWN notifications for terminated actors and free names
+          begin
+            downs = storage.emit_actor_down_for_terminated
+            warn "[Shikibu::Worker] Emitted #{downs} actor DOWN notifications" if downs.positive?
+          rescue StandardError => e
+            log_error('emit_actor_down', e)
+          end
+
           stale = storage.find_stale_locked_workflows(stale_threshold_seconds: 300)
 
           stale.each do |wf|

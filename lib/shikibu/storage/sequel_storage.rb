@@ -4,12 +4,14 @@ require 'sequel'
 require 'json'
 require 'securerandom'
 require_relative 'channel_ops'
+require_relative 'actor_ops'
 
 module Shikibu
   module Storage
     # Sequel-based storage implementation
     class SequelStorage
       include ChannelOps
+      include ActorOps
 
       attr_reader :db
       attr_accessor :notify_enabled
