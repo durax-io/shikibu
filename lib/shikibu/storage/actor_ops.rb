@@ -131,6 +131,39 @@ module Shikibu
         exp = Time.parse(exp.to_s).utc if exp.is_a?(String)
         exp.nil? || exp > Time.now.utc
       end
+
+      # Return FS object at path ({data:, version:, owner:}) or nil.
+      def fs_get(path)
+        @db[:actor_fs].where(path: path).first
+      end
+
+      # CAS write: expected 0 = create, >0 = update iff version matches.
+      # Raises FSConflictError on mismatch.
+      def fs_put(path, data, owner, expected_version)
+        n = if expected_version.zero?
+              begin
+                @db[:actor_fs].insert(
+                  path: path, owner: owner, data: Sequel.blob(data), version: 1,
+                  created_at: current_timestamp, updated_at: current_timestamp
+                )
+              rescue Sequel::DatabaseError
+                0
+              end
+            else
+              @db[:actor_fs].where(path: path, version: expected_version)
+                            .update(data: Sequel.blob(data), owner: owner,
+                                    version: Sequel[:version] + 1, updated_at: current_timestamp)
+            end
+        raise FSConflictError, "actor_fs version conflict: #{path}" if n.zero?
+      end
+
+      # Delete path (expected 0 = unconditional, >0 = version-checked).
+      def fs_delete(path, expected_version)
+        return @db[:actor_fs].where(path: path).delete if expected_version.zero?
+
+        n = @db[:actor_fs].where(path: path, version: expected_version).delete
+        raise FSConflictError, "actor_fs version conflict: #{path}" if n.zero?
+      end
     end
   end
 end

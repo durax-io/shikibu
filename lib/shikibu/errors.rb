@@ -142,3 +142,14 @@ module Shikibu
     end
   end
 end
+
+module Shikibu
+  # Optimistic-concurrency conflict on the shared actor filesystem.
+  class FSConflictError < Error; end
+
+  # Permission denied on the shared actor filesystem.
+  class FSForbiddenError < Error; end
+
+  # FS operation attempted outside an activity body or during replay.
+  class FSOutsideActivityError < Error; end
+end
