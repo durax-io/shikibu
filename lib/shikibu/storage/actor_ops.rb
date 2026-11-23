@@ -83,6 +83,32 @@ module Shikibu
           rows.size
         end
       end
+
+      # Persist a capability grant (secret stored only as a hash).
+      def grant_capability(capability_id:, kind:, target:, secret_hash:, granted_by: nil, expires_at: nil)
+        @db[:actor_capabilities].insert(
+          id: capability_id, kind: kind, target: target,
+          secret_hash: secret_hash, granted_by: granted_by,
+          expires_at: expires_at, created_at: current_timestamp
+        )
+      end
+
+      # Remove a capability grant by ID (idempotent).
+      def revoke_capability(capability_id)
+        @db[:actor_capabilities].where(id: capability_id).delete
+      end
+
+      # True if a non-expired grant exists for (kind, target, secret_hash).
+      def check_capability(kind, target, secret_hash)
+        row = @db[:actor_capabilities]
+              .where(kind: kind, target: target, secret_hash: secret_hash)
+              .first
+        return false unless row
+
+        exp = row[:expires_at]
+        exp = Time.parse(exp.to_s).utc if exp.is_a?(String)
+        exp.nil? || exp > Time.now.utc
+      end
     end
   end
 end

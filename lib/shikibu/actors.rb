@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+require 'digest'
+require 'securerandom'
+
 module Shikibu
   # Actor-style API: name registry (Erlang register/whereis) and monitors
   # (Erlang monitor/'DOWN' messages) layered on the durable kernel.
@@ -41,6 +44,35 @@ module Shikibu
     # Remove a monitor registration (idempotent).
     def unmonitor(ctx, target_instance_id)
       ctx.storage.unmonitor_actor(ctx.instance_id, target_instance_id)
+    end
+
+    CAPABILITY_KINDS = %w[actor channel_pub channel_sub fs_write].freeze
+
+    # Mint a capability for (kind, target) and return the bearer token
+    # "cap:{kind}:{target}:{secret}". Only the hash of the secret is
+    # stored; the plaintext is returned exactly once here.
+    def issue_capability(ctx, kind, target, expires_at: nil)
+      raise ArgumentError, "unknown capability kind: #{kind}" unless CAPABILITY_KINDS.include?(kind)
+
+      secret = SecureRandom.hex(24)
+      ctx.storage.grant_capability(
+        capability_id: "cap-#{SecureRandom.uuid}", kind: kind, target: target,
+        secret_hash: Digest::SHA256.hexdigest(secret),
+        granted_by: ctx.instance_id, expires_at: expires_at
+      )
+      "cap:#{kind}:#{target}:#{secret}"
+    end
+
+    # Verify a capability token for (kind, target). Accepts either the raw
+    # secret or the full "cap:kind:target:secret" token form.
+    def check_capability(ctx, kind, target, token)
+      token = token.split(':').last if token.start_with?('cap:')
+      ctx.storage.check_capability(kind, target, Digest::SHA256.hexdigest(token))
+    end
+
+    # Remove a capability grant by ID (idempotent).
+    def revoke_capability(ctx, capability_id)
+      ctx.storage.revoke_capability(capability_id)
     end
   end
 end
