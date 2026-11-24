@@ -182,6 +182,61 @@ module Shikibu
           .where { expires_at <= Time.now.utc }
           .delete
       end
+
+      # Insert a new open task on a channel.
+      def post_task(task_id:, channel:, data:)
+        @db[:actor_tasks].insert(
+          id: task_id, channel: channel, data: data, state: 'open',
+          created_at: current_timestamp, updated_at: current_timestamp
+        )
+      end
+
+      # Atomically claim the oldest open task on channel for claimant.
+      # Returns the task row or nil when no open task exists.
+      def claim_task(channel, claimant)
+        3.times do
+          candidate = @db[:actor_tasks].where(channel: channel, state: 'open')
+                                       .order(:created_at).limit(1).first
+          return nil if candidate.nil?
+
+          n = @db[:actor_tasks].where(id: candidate[:id], state: 'open')
+                               .update(state: 'claimed', claimed_by: claimant,
+                                       updated_at: current_timestamp)
+          next if n.zero? # lost the race to another claimant — retry
+
+          return @db[:actor_tasks].where(id: candidate[:id]).first
+        end
+        nil
+      end
+
+      # Mark a claimed task done/failed. Only the claimant may transition —
+      # raises TaskConflictError otherwise.
+      def complete_task(task_id:, claimant:, result: nil, failed: false)
+        n = @db[:actor_tasks]
+            .where(id: task_id, claimed_by: claimant, state: 'claimed')
+            .update(state: failed ? 'failed' : 'done', result: result,
+                    updated_at: current_timestamp)
+        raise TaskConflictError, "actor_tasks conflict: #{task_id}" if n.zero?
+      end
+
+      # Return tasks on channel filtered by state (nil = all).
+      def list_tasks(channel, state = nil)
+        ds = @db[:actor_tasks].where(channel: channel).order(:created_at)
+        ds = ds.where(state: state) if state
+        ds.all
+      end
+
+      # Return messages on channel published after the message_id cursor
+      # (nil reads all, oldest first).
+      def channel_messages_since(channel, message_id = nil)
+        ds = @db[:channel_messages].where(channel: channel).order(:id)
+        if message_id
+          cursor_id = @db[:channel_messages].where(message_id: message_id)
+                                            .get(:id)
+          ds = ds.where { id > (cursor_id || 0) } if cursor_id
+        end
+        ds.all
+      end
     end
   end
 end

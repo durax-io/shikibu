@@ -152,4 +152,7 @@ module Shikibu
 
   # FS operation attempted outside an activity body or during replay.
   class FSOutsideActivityError < Error; end
+
+  # Task state transition lost the race (already claimed/completed).
+  class TaskConflictError < Error; end
 end
