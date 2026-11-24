@@ -128,7 +128,11 @@ module Shikibu
         return false unless row
 
         exp = row[:expires_at]
-        exp = Time.parse(exp.to_s).utc if exp.is_a?(String)
+        if exp.is_a?(String)
+          # Naive timestamps are stored in UTC; parse them as such, not
+          # as local time.
+          exp = Time.parse("#{exp} UTC").utc
+        end
         exp.nil? || exp > Time.now.utc
       end
 
@@ -163,6 +167,20 @@ module Shikibu
 
         n = @db[:actor_fs].where(path: path, version: expected_version).delete
         raise FSConflictError, "actor_fs version conflict: #{path}" if n.zero?
+      end
+
+      # Return blob metadata ({size_bytes:, created_by:, created_at:}) or nil.
+      def get_blob_info(hash)
+        @db[:payload_blobs].where(hash: hash)
+                           .select(:size_bytes, :created_by, :created_at).first
+      end
+
+      # Remove expired capability grants (leader sweep). Returns count.
+      def delete_expired_capabilities
+        @db[:actor_capabilities]
+          .exclude(expires_at: nil)
+          .where { expires_at <= Time.now.utc }
+          .delete
       end
     end
   end

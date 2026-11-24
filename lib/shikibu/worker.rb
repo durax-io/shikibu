@@ -194,6 +194,13 @@ module Shikibu
             log_error('emit_actor_down', e)
           end
 
+          begin
+            expired = storage.delete_expired_capabilities
+            warn "[Shikibu::Worker] Deleted #{expired} expired capabilities" if expired.positive?
+          rescue StandardError => e
+            log_error('delete_expired_capabilities', e)
+          end
+
           stale = storage.find_stale_locked_workflows(stale_threshold_seconds: 300)
 
           stale.each do |wf|

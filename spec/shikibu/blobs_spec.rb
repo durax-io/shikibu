@@ -27,3 +27,28 @@ RSpec.describe 'Blob store' do
       .to raise_error(KeyError, /blob not found/)
   end
 end
+
+RSpec.describe 'Blob stat + expired capability sweep' do
+  let(:storage) { Shikibu::Storage::SequelStorage.new('sqlite::memory:', auto_migrate: true) }
+
+  it 'returns blob metadata' do
+    storage.put_blob('h1', 'abcd', created_by: 'wf-9')
+    info = storage.get_blob_info('h1')
+    expect(info[:size_bytes]).to eq 4
+    expect(info[:created_by]).to eq 'wf-9'
+    expect(storage.get_blob_info('nope')).to be_nil
+  end
+
+  it 'sweeps only expired grants' do
+    h = ->(s) { Digest::SHA256.hexdigest(s) }
+    storage.grant_capability(capability_id: 'c1', kind: 'k', target: 't1',
+                             secret_hash: h.call('s1'), expires_at: Time.now.utc - 60)
+    storage.grant_capability(capability_id: 'c2', kind: 'k', target: 't2',
+                             secret_hash: h.call('s2'), expires_at: Time.now.utc + 60)
+    storage.grant_capability(capability_id: 'c3', kind: 'k', target: 't3',
+                             secret_hash: h.call('s3'))
+    expect(storage.delete_expired_capabilities).to eq 1
+    expect(storage.check_capability('k', 't2', h.call('s2'))).to be true
+    expect(storage.check_capability('k', 't3', h.call('s3'))).to be true
+  end
+end
