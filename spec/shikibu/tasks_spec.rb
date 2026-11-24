@@ -108,3 +108,48 @@ RSpec.describe 'Task event stream' do
     )
   end
 end
+
+RSpec.describe 'Orphan task reclaim' do
+  let(:storage) { Shikibu::Storage::SequelStorage.new(TestDatabase.url, auto_migrate: true) }
+  let(:w1) { "wf-r1-#{SecureRandom.hex(6)}" }
+
+  before do
+    storage.save_workflow_definition(
+      workflow_name: 'wf', source_hash: 'h1', source_code: 'def execute; end'
+    )
+    storage.create_instance(
+      instance_id: w1, workflow_name: 'wf', source_hash: 'h1',
+      owner_service: 'test', input_data: {}
+    )
+  end
+
+  it 'returns stale claims to open and stamps attempts on claim' do
+    sfx = SecureRandom.hex(4)
+    ch = "tasks:r:#{sfx}"
+    t1 = "tr1-#{sfx}"
+    t2 = "tr2-#{sfx}"
+    storage.post_task(task_id: t1, channel: ch, data: '{}')
+    storage.post_task(task_id: t2, channel: ch, data: '{}')
+
+    expect(storage.claim_task(ch, w1)[:id]).to eq(t1)
+    expect(storage.claim_task(ch, "wf-r2-#{sfx}")[:id]).to eq(t2)
+
+    # attempts incremented on claim
+    expect(storage.get_task(t1)[:attempts]).to eq(1)
+
+    # fresh claims are not stale
+    expect(storage.reclaim_stale_tasks(max_age_seconds: 3600)).to eq(0)
+
+    # backdate t1's claimed_at to simulate an orphaned claim
+    storage.db[:actor_tasks].where(id: t1)
+           .update(claimed_at: Time.now.utc - 7200)
+
+    expect(storage.reclaim_stale_tasks(max_age_seconds: 3600)).to eq(1)
+    t = storage.get_task(t1)
+    expect(t[:state]).to eq('open')
+    expect(t[:claimed_by]).to be_nil
+    # fresh claim untouched
+    t2row = storage.get_task(t2)
+    expect(t2row[:state]).to eq('claimed')
+  end
+end

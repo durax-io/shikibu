@@ -63,6 +63,21 @@ module Shikibu
       ctx.storage.fs_put(path, data, ctx.instance_id, expected_version)
     end
 
+    # List FS objects (path/owner/version — no data) under prefix, ordered
+    # by path. Permissions follow read: an actor may only list its own
+    # /actor/{id}/ space; /shared/ is open.
+    def list(ctx, prefix)
+      check_activity!(ctx)
+      if prefix.start_with?('/actor/')
+        owner = prefix.delete_prefix('/actor/').split('/', 2).first
+        raise FSForbiddenError, "cannot list another actor's private space" \
+          unless owner == ctx.instance_id
+      elsif !prefix.start_with?('/shared')
+        raise FSForbiddenError, 'prefix must be under /actor/{id}/ or /shared/'
+      end
+      ctx.storage.fs_list(prefix)
+    end
+
     # Delete path (expected_version 0 = unconditional).
     def delete(ctx, path, expected_version, capability_token: nil)
       check_activity!(ctx)

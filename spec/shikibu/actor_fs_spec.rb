@@ -54,3 +54,37 @@ RSpec.describe 'Actor FS' do
       .to raise_error(Shikibu::FSForbiddenError)
   end
 end
+
+RSpec.describe 'FS.list' do
+  let(:storage) { Shikibu::Storage::SequelStorage.new('sqlite::memory:', auto_migrate: true) }
+  let(:ctx_class) do
+    Struct.new(:storage, :instance_id, :replaying, :current_activity_id) do
+      def replaying? = self[:replaying]
+    end
+  end
+  let(:ctx) { ctx_class.new(storage, 'actor-a', false, 'act-1') }
+  let(:other) { ctx_class.new(storage, 'actor-b', false, 'act-1') }
+
+  it 'lists metadata under prefix with permission checks' do
+    storage.fs_put('/actor/actor-a/x.txt', 'a', 'actor-a', 0)
+    storage.fs_put('/actor/actor-a/y.txt', 'b', 'actor-a', 0)
+    storage.fs_put('/actor/actor-b/z.txt', 'c', 'actor-b', 0)
+    storage.fs_put('/shared/pub/p.txt', 'd', 'actor-a', 0)
+
+    lst = Shikibu::FS.list(ctx, '/actor/actor-a/')
+    expect(lst.map { |o| o[:path] }).to eq ['/actor/actor-a/x.txt', '/actor/actor-a/y.txt']
+    expect(lst[0][:version]).to eq 1
+    expect(lst[0]).not_to have_key(:data)
+
+    expect(Shikibu::FS.list(ctx, '/shared/').size).to eq 1
+    expect { Shikibu::FS.list(ctx, '/actor/actor-b/') }
+      .to raise_error(Shikibu::FSForbiddenError)
+    expect { Shikibu::FS.list(ctx, '/etc/') }
+      .to raise_error(Shikibu::FSForbiddenError)
+
+    # LIKE metachars in prefix are matched literally
+    storage.fs_put('/shared/100%/real', 'x', 'actor-a', 0)
+    expect(Shikibu::FS.list(ctx, '/shared/100%/').map { |o| o[:path] })
+      .to eq ['/shared/100%/real']
+  end
+end

@@ -169,6 +169,14 @@ module Shikibu
         raise FSConflictError, "actor_fs version conflict: #{path}" if n.zero?
       end
 
+      # Return FS objects (path/owner/version — no data) under prefix,
+      # ordered by path. LIKE metachars in prefix are matched literally.
+      def fs_list(prefix)
+        escaped = prefix.gsub(/[\\%_]/) { |c| "\\#{c}" }
+        @db[:actor_fs].where(Sequel.like(:path, "#{escaped}%", '\\'))
+                      .select(:path, :owner, :version).order(:path).all
+      end
+
       # Return blob metadata ({size_bytes:, created_by:, created_at:}) or nil.
       def get_blob_info(hash)
         @db[:payload_blobs].where(hash: hash)
@@ -199,6 +207,17 @@ module Shikibu
         @db[:actor_tasks].where(id: task_id).first
       end
 
+      # Orphan reclaim: 'claimed' rows older than max_age_seconds were
+      # abandoned by a crashed claimant — return them to 'open' so another
+      # worker can pick them up. Returns the reclaimed count.
+      def reclaim_stale_tasks(max_age_seconds: 300)
+        @db[:actor_tasks]
+          .where(state: 'claimed')
+          .where { claimed_at < Time.now.utc - max_age_seconds }
+          .update(state: 'open', claimed_by: nil, claimed_at: nil,
+                  updated_at: current_timestamp)
+      end
+
       # Atomically claim the oldest open task on channel for claimant.
       # Returns the task row or nil when no open task exists.
       def claim_task(channel, claimant)
@@ -209,6 +228,8 @@ module Shikibu
 
           n = @db[:actor_tasks].where(id: candidate[:id], state: 'open')
                                .update(state: 'claimed', claimed_by: claimant,
+                                       claimed_at: current_timestamp,
+                                       attempts: Sequel[:attempts] + 1,
                                        updated_at: current_timestamp)
           next if n.zero? # lost the race to another claimant — retry
 

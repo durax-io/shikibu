@@ -201,6 +201,15 @@ module Shikibu
             log_error('delete_expired_capabilities', e)
           end
 
+          # Orphan-task reclaim: 'claimed' rows older than the lock lease
+          # were abandoned by a crashed claimant — reopen them.
+          begin
+            reclaimed = storage.reclaim_stale_tasks(max_age_seconds: 300)
+            warn "[Shikibu::Worker] Reclaimed #{reclaimed} stale task(s)" if reclaimed.positive?
+          rescue StandardError => e
+            log_error('reclaim_stale_tasks', e)
+          end
+
           stale = storage.find_stale_locked_workflows(stale_threshold_seconds: 300)
 
           stale.each do |wf|
