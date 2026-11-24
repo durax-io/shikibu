@@ -18,48 +18,93 @@ RSpec.describe 'Task primitive + cursor reads' do
   end
 
   it 'claims and completes tasks with CAS on claimant' do
-    storage.post_task(task_id: 't1', channel: 'tasks:x', data: '{"n":1}')
-    storage.post_task(task_id: 't2', channel: 'tasks:x', data: '{"n":2}')
-    storage.post_task(task_id: 't3', channel: 'tasks:y', data: '{"n":3}')
+    sfx = SecureRandom.hex(4)
+    chx = "tasks:x:#{sfx}"
+    chy = "tasks:y:#{sfx}"
+    storage.post_task(task_id: "t1-#{sfx}", channel: chx, data: '{"n":1}')
+    storage.post_task(task_id: "t2-#{sfx}", channel: chx, data: '{"n":2}')
+    storage.post_task(task_id: "t3-#{sfx}", channel: chy, data: '{"n":3}')
 
-    task = storage.claim_task('tasks:x', w1)
-    expect(task[:id]).to eq('t1')
+    task = storage.claim_task(chx, w1)
+    expect(task[:id]).to eq("t1-#{sfx}")
     expect(task[:state]).to eq('claimed')
     expect(task[:claimed_by]).to eq(w1)
 
-    task2 = storage.claim_task('tasks:x', w2)
-    expect(task2[:id]).to eq('t2')
+    task2 = storage.claim_task(chx, w2)
+    expect(task2[:id]).to eq("t2-#{sfx}")
 
-    expect(storage.claim_task('tasks:x', 'wf-other')).to be_nil
+    expect(storage.claim_task(chx, 'wf-other')).to be_nil
 
     # only claimant may complete
     expect do
-      storage.complete_task(task_id: 't1', claimant: w2, result: '{"ok":true}')
+      storage.complete_task(task_id: "t1-#{sfx}", claimant: w2, result: '{"ok":true}')
     end.to raise_error(Shikibu::TaskConflictError)
-    storage.complete_task(task_id: 't1', claimant: w1, result: '{"ok":true}')
-    storage.complete_task(task_id: 't2', claimant: w2, result: '{"err":"x"}', failed: true)
+    storage.complete_task(task_id: "t1-#{sfx}", claimant: w1, result: '{"ok":true}')
+    storage.complete_task(task_id: "t2-#{sfx}", claimant: w2, result: '{"err":"x"}', failed: true)
 
-    states = storage.list_tasks('tasks:x').map { |t| t[:state] }
+    states = storage.list_tasks(chx).map { |t| t[:state] }
     expect(states).to eq(%w[done failed])
-    expect(storage.list_tasks('tasks:x', 'open')).to be_empty
-    expect(storage.list_tasks('tasks:y', 'open').size).to eq(1)
+    expect(storage.list_tasks(chx, 'open')).to be_empty
+    expect(storage.list_tasks(chy, 'open').size).to eq(1)
   end
 
   it 'reads channel messages since a cursor' do
+    ch = "cur:#{SecureRandom.hex(4)}"
     ids = (1..3).map do |n|
-      storage.publish_message(channel: 'cur', data: { i: n })
+      storage.publish_message(channel: ch, data: { i: n })
     end
 
-    all = storage.channel_messages_since('cur')
+    all = storage.channel_messages_since(ch)
     expect(all.size).to eq(3)
     expect(all[0][:message_id]).to eq(ids[0])
 
-    rest = storage.channel_messages_since('cur', ids[0])
+    rest = storage.channel_messages_since(ch, ids[0])
     expect(rest.size).to eq(2)
     expect(rest[0][:message_id]).to eq(ids[1])
 
-    expect(storage.channel_messages_since('cur', ids[2])).to be_empty
+    expect(storage.channel_messages_since(ch, ids[2])).to be_empty
     # unknown cursor reads all (cursor falls back to unfiltered)
-    expect(storage.channel_messages_since('cur', 'no-such-id').size).to eq(3)
+    expect(storage.channel_messages_since(ch, 'no-such-id').size).to eq(3)
+  end
+end
+
+RSpec.describe 'Task event stream' do
+  let(:storage) { Shikibu::Storage::SequelStorage.new(TestDatabase.url, auto_migrate: true) }
+  let(:w1) { "wf-#{SecureRandom.hex(6)}" }
+
+  before do
+    storage.save_workflow_definition(
+      workflow_name: 'wf', source_hash: 'h1', source_code: 'def execute; end'
+    )
+    storage.create_instance(
+      instance_id: w1, workflow_name: 'wf', source_hash: 'h1',
+      owner_service: 'test', input_data: {}
+    )
+  end
+
+  it 'publishes lifecycle notices on {channel}:tasks and get_task reads state' do
+    suffix = SecureRandom.hex(4)
+    tid = "t-#{suffix}"
+    ch = "tasks:ev:#{suffix}"
+
+    storage.post_task(task_id: tid, channel: ch, data: '{"n":1}')
+    msgs = storage.channel_messages_since("#{ch}:tasks")
+    expect(msgs.size).to eq(1)
+    expect(JSON.parse(msgs[0][:data])).to eq(
+      'type' => 'task_posted', 'task_id' => tid, 'channel' => ch
+    )
+
+    expect(storage.get_task(tid)[:state]).to eq('open')
+    expect(storage.get_task("nope-#{suffix}")).to be_nil
+
+    storage.claim_task(ch, w1)
+    storage.complete_task(task_id: tid, claimant: w1, result: '{"ok":true}')
+
+    msgs = storage.channel_messages_since("#{ch}:tasks", msgs[0][:message_id])
+    expect(msgs.size).to eq(2)
+    expect(JSON.parse(msgs[0][:data])['type']).to eq('task_claimed')
+    expect(JSON.parse(msgs[1][:data])).to eq(
+      'type' => 'task_state', 'task_id' => tid, 'state' => 'done'
+    )
   end
 end

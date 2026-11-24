@@ -183,12 +183,20 @@ module Shikibu
           .delete
       end
 
-      # Insert a new open task on a channel.
+      # Insert a new open task on a channel + "task_posted" notice on
+      # the channel's task-event stream ({channel}:tasks).
       def post_task(task_id:, channel:, data:)
         @db[:actor_tasks].insert(
           id: task_id, channel: channel, data: data, state: 'open',
           created_at: current_timestamp, updated_at: current_timestamp
         )
+        publish_message(channel: "#{channel}:tasks",
+                        data: { type: 'task_posted', task_id: task_id, channel: channel })
+      end
+
+      # Return the task by ID, or nil.
+      def get_task(task_id)
+        @db[:actor_tasks].where(id: task_id).first
       end
 
       # Atomically claim the oldest open task on channel for claimant.
@@ -204,6 +212,9 @@ module Shikibu
                                        updated_at: current_timestamp)
           next if n.zero? # lost the race to another claimant — retry
 
+          publish_message(channel: "#{channel}:tasks",
+                          data: { type: 'task_claimed', task_id: candidate[:id],
+                                  claimed_by: claimant })
           return @db[:actor_tasks].where(id: candidate[:id]).first
         end
         nil
@@ -217,6 +228,11 @@ module Shikibu
             .update(state: failed ? 'failed' : 'done', result: result,
                     updated_at: current_timestamp)
         raise TaskConflictError, "actor_tasks conflict: #{task_id}" if n.zero?
+
+        state = failed ? 'failed' : 'done'
+        channel = @db[:actor_tasks].where(id: task_id).get(:channel)
+        publish_message(channel: "#{channel}:tasks",
+                        data: { type: 'task_state', task_id: task_id, state: state })
       end
 
       # Return tasks on channel filtered by state (nil = all).

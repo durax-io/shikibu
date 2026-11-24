@@ -155,4 +155,7 @@ module Shikibu
 
   # Task state transition lost the race (already claimed/completed).
   class TaskConflictError < Error; end
+
+  # Task ID does not exist.
+  class TaskNotFoundError < Error; end
 end
