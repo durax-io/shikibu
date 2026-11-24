@@ -34,7 +34,8 @@ RSpec.describe 'Capabilities' do
 
   it 'issues and verifies tokens via the public API' do
     ctx = Struct.new(:storage, :instance_id).new(storage, 'cap-wf-1')
-    token = Shikibu::Actors.issue_capability(ctx, 'channel_pub', 'orders')
+    token, cap_id = Shikibu::Actors.issue_capability(ctx, 'channel_pub', 'orders')
+    expect(cap_id).to start_with('cap-')
     kind, target, secret = token.split(':').last(3)
     expect(kind).to eq('channel_pub')
     expect(target).to eq('orders')

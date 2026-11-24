@@ -146,7 +146,7 @@ module Shikibu
                   path: path, owner: owner, data: Sequel.blob(data), version: 1,
                   created_at: current_timestamp, updated_at: current_timestamp
                 )
-              rescue Sequel::DatabaseError
+              rescue Sequel::UniqueConstraintViolation
                 0
               end
             else

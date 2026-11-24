@@ -48,19 +48,21 @@ module Shikibu
 
     CAPABILITY_KINDS = %w[actor channel_pub channel_sub fs_write].freeze
 
-    # Mint a capability for (kind, target) and return the bearer token
-    # "cap:{kind}:{target}:{secret}". Only the hash of the secret is
-    # stored; the plaintext is returned exactly once here.
+    # Mint a capability for (kind, target). Returns
+    # [token, capability_id] — the bearer token "cap:{kind}:{target}:{secret}"
+    # and the grant ID needed by revoke_capability. Only the hash of the
+    # secret is stored; the plaintext is returned exactly once here.
     def issue_capability(ctx, kind, target, expires_at: nil)
       raise ArgumentError, "unknown capability kind: #{kind}" unless CAPABILITY_KINDS.include?(kind)
 
       secret = SecureRandom.hex(24)
+      cap_id = "cap-#{SecureRandom.uuid}"
       ctx.storage.grant_capability(
-        capability_id: "cap-#{SecureRandom.uuid}", kind: kind, target: target,
+        capability_id: cap_id, kind: kind, target: target,
         secret_hash: Digest::SHA256.hexdigest(secret),
         granted_by: ctx.instance_id, expires_at: expires_at
       )
-      "cap:#{kind}:#{target}:#{secret}"
+      ["cap:#{kind}:#{target}:#{secret}", cap_id]
     end
 
     # Verify a capability token for (kind, target). Accepts either the raw

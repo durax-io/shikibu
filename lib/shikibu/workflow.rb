@@ -376,7 +376,14 @@ module Shikibu
     def execute_single_compensation(comp, compensation_id)
       # Execute compensation and record result atomically in a transaction
       ctx.storage.transaction do
-        comp[:block].call
+        # Mark as in-activity so FS ops are allowed inside compensations
+        prev_activity_id = ctx.current_activity_id
+        ctx.current_activity_id = "compensation:#{compensation_id || comp[:activity_id]}"
+        begin
+          comp[:block].call
+        ensure
+          ctx.current_activity_id = prev_activity_id
+        end
 
         # Record successful compensation (Romancy/Edda compatible format)
         ctx.storage.append_history(
