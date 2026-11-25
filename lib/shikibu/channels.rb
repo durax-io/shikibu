@@ -86,6 +86,20 @@ module Shikibu
 
     module_function
 
+    # Sealed-channel semantics: while no grants of kind exist for the
+    # channel it is open to everyone; once the first grant is issued the
+    # operation requires a valid capability token.
+    def enforce_channel_capability(ctx, kind, channel, token)
+      return unless ctx.storage.capability_grants?(kind, channel)
+
+      raise ChannelPermissionError, "channel '#{channel}' is sealed for #{kind}" if token.nil? || token.empty?
+
+      secret = token.start_with?('cap:') ? token.split(':').last : token
+      return if ctx.storage.check_capability(kind, channel, Digest::SHA256.hexdigest(secret))
+
+      raise ChannelPermissionError, "invalid capability for channel '#{channel}'"
+    end
+
     # Subscribe to a channel
     # @param ctx [WorkflowContext] Workflow context
     # @param channel [String] Channel name
@@ -137,7 +151,7 @@ module Shikibu
     # @param mode [Symbol, String] Subscription mode
     # @return [Message] Received message
     # @raise [MessageTimeoutError] If timeout expires
-    def receive(ctx, channel, timeout: nil, mode: :broadcast)
+    def receive(ctx, channel, timeout: nil, mode: :broadcast, capability_token: nil)
       mode_str = mode.to_s
       activity_id = ctx.generate_activity_id("receive:#{channel}")
 
@@ -156,6 +170,9 @@ module Shikibu
         # Timeout was recorded
         raise MessageTimeoutError.new(channel, timeout)
       end
+
+      # Enforcement after the replay cache lookup: replays never re-check.
+      enforce_channel_capability(ctx, 'channel_sub', channel, capability_token)
 
       # Try to get pending message immediately
       message, claimed = try_receive_immediate(ctx, actual_channel, mode_str)
@@ -189,12 +206,14 @@ module Shikibu
     # @param data [Object] Message data
     # @param metadata [Hash, nil] Optional metadata
     # @return [String] Message ID
-    def publish(ctx, channel, data, metadata: nil)
+    def publish(ctx, channel, data, metadata: nil, capability_token: nil)
       full_metadata = (metadata || {}).merge(
         source_instance_id: ctx.instance_id,
         source_workflow: ctx.workflow_name,
         published_at: Time.now.iso8601
       )
+
+      enforce_channel_capability(ctx, 'channel_pub', channel, capability_token)
 
       result = ctx.storage.publish_message(
         channel: channel,
@@ -215,7 +234,7 @@ module Shikibu
     # @param data [Object] Message data
     # @param metadata [Hash, nil] Optional metadata
     # @return [String] Message ID
-    def send_to(ctx, target_instance_id, channel, data, metadata: nil)
+    def send_to(ctx, target_instance_id, channel, data, metadata: nil, capability_token: nil)
       direct_channel = "#{channel}:#{target_instance_id}"
 
       full_metadata = (metadata || {}).merge(
@@ -224,6 +243,8 @@ module Shikibu
         target_instance_id: target_instance_id,
         published_at: Time.now.iso8601
       )
+
+      enforce_channel_capability(ctx, 'channel_pub', channel, capability_token)
 
       ctx.storage.publish_message(
         channel: direct_channel,

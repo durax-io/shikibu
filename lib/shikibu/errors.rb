@@ -148,6 +148,8 @@ module Shikibu
   class FSConflictError < Error; end
 
   # Permission denied on the shared actor filesystem.
+  class ChannelPermissionError < StandardError; end
+
   class FSForbiddenError < Error; end
 
   # FS operation attempted outside an activity body or during replay.

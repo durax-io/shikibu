@@ -121,6 +121,10 @@ module Shikibu
         row && row[:data]
       end
 
+      def capability_grants?(kind, target)
+        @db[:actor_capabilities].where(kind: kind, target: target).any?
+      end
+
       def check_capability(kind, target, secret_hash)
         row = @db[:actor_capabilities]
               .where(kind: kind, target: target, secret_hash: secret_hash)
