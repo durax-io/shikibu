@@ -1,0 +1,226 @@
+# frozen_string_literal: true
+
+module Shikibu
+  # Erlang-style child supervision as a library workflow.
+  #
+  # A supervisor is an ordinary actor (workflow) that starts a fixed set of
+  # child actors, watches their statuses, and restarts them according to a
+  # strategy. Parity with romancy/edda supervisors — see edda/supervisor.py
+  # for the full design notes. Key points:
+  #
+  # - Restart = new instance, deterministic generation id "{sup}:{name}:gN"
+  # - Poll is authoritative (no monitor/DOWN dependency — shikibu recur
+  #   continues on a NEW instance, so direct-channel subscriptions would
+  #   not survive iterations; sleep bounds the poll interval instead)
+  # - 'recurred' counts as alive
+  # - Restarting a live child cancels it best-effort, then spawns the
+  #   replacement generation immediately
+  # - History stays bounded because each iteration ends in recur
+  #
+  # Usage:
+  #
+  #   sup = Shikibu::Supervisor.define(
+  #     "pipeline-sup",
+  #     strategy: Shikibu::Supervisor::ONE_FOR_ONE,
+  #     max_restarts: 5,
+  #     within_seconds: 60,
+  #     children: [
+  #       Shikibu::Supervisor::ChildSpec.new(
+  #         name: "worker", workflow: "my_worker",
+  #         input: { x: 1 }, restart: Shikibu::Supervisor::TRANSIENT
+  #       ),
+  #     ]
+  #   )
+  #   instance_id = sup.start(app)
+  #
+  module Supervisor
+    PERMANENT = 0  # always restart, even on normal completion
+    TRANSIENT = 1  # restart only on abnormal termination (failed/cancelled)
+    TEMPORARY = 2  # never restart
+
+    ONE_FOR_ONE = 0   # restart only the dead child
+    ONE_FOR_ALL = 1   # restart all non-terminal children
+    REST_FOR_ONE = 2  # restart the dead child and all started after it
+
+    ChildSpec = Struct.new(:name, :workflow, :input, :restart, keyword_init: true) do
+      def initialize(name:, workflow:, input: {}, restart: TRANSIENT)
+        super
+      end
+    end
+
+    DEAD = %w[completed failed cancelled].freeze
+
+    def self.needs_restart?(mode, status)
+      case mode
+      when PERMANENT then true
+      when TRANSIENT then %w[failed cancelled].include?(status)
+      else false
+      end
+    end
+
+    # Step 1: classify children. Never-spawned children are spawn-pending
+    # (not dead, no cascade trigger, not counted toward intensity).
+    # Mutates terminal/final_status on the child hashes; returns
+    # [statuses, restart_flags, dead_idx].
+    def self.classify(storage, state_children)
+      statuses = []
+      restart = []
+      dead_idx = -1
+      state_children.each_with_index do |c, i|
+        if c['terminal']
+          statuses[i] = 'terminal'
+          restart[i] = false
+          next
+        end
+        if c['instance_id'].to_s.empty?
+          statuses[i] = ''
+          restart[i] = true # initial spawn
+          next
+        end
+        inst = storage.get_instance(c['instance_id'])
+        status = inst ? inst[:status].to_s : 'failed'
+        statuses[i] = status
+        unless DEAD.include?(status)
+          restart[i] = false
+          next
+        end
+        if needs_restart?(c['spec']['restart'], status)
+          restart[i] = true
+          dead_idx = i if dead_idx == -1
+        else
+          c['terminal'] = true
+          c['final_status'] = status
+          restart[i] = false
+        end
+      end
+      [statuses, restart, dead_idx]
+    end
+
+    # Step 2: expand the restart set per strategy.
+    def self.expand_restart_set(strategy, state_children, restart, dead_idx)
+      return if dead_idx.negative?
+
+      case strategy
+      when ONE_FOR_ALL
+        state_children.each_with_index do |c, i|
+          restart[i] = true unless c['terminal']
+        end
+      when REST_FOR_ONE
+        (dead_idx...state_children.length).each do |i|
+          restart[i] = true unless state_children[i]['terminal']
+        end
+      end
+    end
+
+    # Step 3: restart flagged children — cancel if alive, spawn next
+    # generation. Returns how many replacements (initial spawns excluded).
+    def self.respawn(storage, sup_instance_id, state_children, statuses, restart)
+      restarted = 0
+      state_children.each_with_index do |c, i|
+        next unless restart[i]
+
+        initial = c['instance_id'].to_s.empty?
+        storage.update_instance_status(c['instance_id'], 'cancelled') if !initial && !DEAD.include?(statuses[i])
+        gen = c['generation'].to_i + 1
+        c['instance_id'] = "#{sup_instance_id}:#{c['spec']['name']}:g#{gen}"
+        c['generation'] = gen
+        spawn_child(storage, c)
+        restarted += 1 unless initial
+      end
+      restarted
+    end
+
+    def self.spawn_child(storage, child)
+      child_class = Shikibu.workflow_registry[child['spec']['workflow']]
+      source_hash = child_class ? child_class.source_hash : ''
+      unless source_hash.empty?
+        storage.save_workflow_definition(
+          workflow_name: child['spec']['workflow'],
+          source_hash: source_hash,
+          source_code: child_class.source_code
+        )
+      end
+      storage.create_instance(
+        instance_id: child['instance_id'],
+        workflow_name: child['spec']['workflow'],
+        source_hash: source_hash,
+        owner_service: 'supervisor',
+        input_data: child['spec']['input'],
+        status: 'running'
+      )
+    end
+
+    # One authoritative pass over the children, designed to run inside a
+    # single activity (atomic + cached on replay).
+    def self.sync_pass(storage, sup_instance_id, state_children, strategy)
+      state_children = state_children.map(&:dup)
+      statuses, restart, dead_idx = classify(storage, state_children)
+      expand_restart_set(strategy, state_children, restart, dead_idx)
+      restarted = respawn(storage, sup_instance_id, state_children, statuses, restart)
+      {
+        'children' => state_children,
+        'restarted_count' => restarted,
+        'alive_count' => state_children.count { |c| !c['terminal'] },
+        'now' => Time.now.to_f
+      }
+    end
+
+    def self.define(name, strategy: ONE_FOR_ONE, max_restarts: 0, within_seconds: 60, poll_seconds: 30, children: [])
+      Class.new(Shikibu::Workflow) do
+        workflow_name name
+
+        define_method(:execute) do |state: nil|
+          # Resumed instances see deeply-symbolized input keys (shikibu
+          # parses stored input with symbol keys); normalize to strings.
+          state = JSON.parse(JSON.generate(state)) if state.is_a?(Hash)
+          if state.nil? || state['children'].nil? || state['children'].empty?
+            state = Shikibu::Supervisor.initial_state(children)
+          end
+
+          out = activity(:sync) do
+            Shikibu::Supervisor.sync_pass(ctx.storage, ctx.instance_id, state['children'], strategy)
+          end
+          out = JSON.parse(JSON.generate(out)) # normalize key types across replay
+          state['children'] = out['children']
+
+          Shikibu::Supervisor.check_intensity(state, out, max_restarts, within_seconds)
+
+          if out['alive_count'].zero?
+            next {
+              'children' => state['children'],
+              'total_restarts' => state['restarts'].length,
+              'outcome' => 'completed'
+            }
+          end
+
+          sleep poll_seconds
+          recur(state: state)
+        end
+      end.tap(&:register!)
+    end
+
+    def self.initial_state(children)
+      {
+        'children' => children.map do |c|
+          {
+            'spec' => { 'name' => c.name, 'workflow' => c.workflow,
+                        'input' => c.input, 'restart' => c.restart },
+            'instance_id' => '', 'generation' => 0
+          }
+        end,
+        'restarts' => []
+      }
+    end
+
+    def self.check_intensity(state, out, max_restarts, within_seconds)
+      return unless out['restarted_count'].positive?
+
+      cutoff = out['now'] - within_seconds
+      state['restarts'] = state['restarts'].select { |t| t >= cutoff }
+      out['restarted_count'].times { state['restarts'] << out['now'] }
+      return unless max_restarts.positive? && state['restarts'].length > max_restarts
+
+      raise 'supervisor: restart intensity exceeded'
+    end
+  end
+end

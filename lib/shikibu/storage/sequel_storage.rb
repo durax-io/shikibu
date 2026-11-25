@@ -337,8 +337,10 @@ module Shikibu
       def archive_history(instance_id)
         now = current_timestamp
 
-        # Copy to archive
+        # Copy to archive — the column list is required: without it the
+        # INSERT SELECT must supply every table column (including id).
         @db[:workflow_history_archive].insert(
+          %i[instance_id activity_id event_type data_type event_data event_data_binary created_at archived_at],
           @db[:workflow_history]
             .where(instance_id: instance_id)
             .select(
