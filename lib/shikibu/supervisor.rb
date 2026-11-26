@@ -124,13 +124,13 @@ module Shikibu
         gen = c['generation'].to_i + 1
         c['instance_id'] = "#{sup_instance_id}:#{c['spec']['name']}:g#{gen}"
         c['generation'] = gen
-        spawn_child(storage, c)
+        spawn_child(storage, c, parent_instance_id: sup_instance_id)
         restarted += 1 unless initial
       end
       restarted
     end
 
-    def self.spawn_child(storage, child)
+    def self.spawn_child(storage, child, parent_instance_id: nil)
       child_class = Shikibu.workflow_registry[child['spec']['workflow']]
       source_hash = child_class ? child_class.source_hash : ''
       unless source_hash.empty?
@@ -146,7 +146,8 @@ module Shikibu
         source_hash: source_hash,
         owner_service: 'supervisor',
         input_data: child['spec']['input'],
-        status: 'running'
+        status: 'running',
+        parent_instance_id: parent_instance_id
       )
     end
 

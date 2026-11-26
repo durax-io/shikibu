@@ -123,6 +123,9 @@ module Shikibu
           send_notify(Notify::Channel::WORKFLOW_RESUMABLE, { wf_id: instance_id }) if result
 
           result
+        rescue StandardError => e
+          warn "[Shikibu::Storage] Failed to deliver #{message_id} to #{instance_id}: #{e.class}: #{e.message}"
+          nil
         ensure
           # Always release the lock
           release_lock(instance_id, worker_id)

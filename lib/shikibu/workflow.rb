@@ -167,8 +167,8 @@ module Shikibu
       # @param input [Hash] Input parameters
       # @param instance_id [String, nil] Optional custom instance ID
       # @return [String] The instance ID
-      def start(app, instance_id: nil, **input)
-        app.start_workflow(self, instance_id: instance_id, **input)
+      def start(app, instance_id: nil, sandboxed: false, **input)
+        app.start_workflow(self, instance_id: instance_id, sandboxed: sandboxed, **input)
       end
 
       # Run workflow using global Shikibu.app

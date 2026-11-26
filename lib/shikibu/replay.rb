@@ -16,7 +16,7 @@ module Shikibu
     # @param instance_id [String] Instance ID
     # @param input [Hash, Object] Input parameters (Hash for untyped, typed object for typed workflows)
     # @return [Object, nil] Workflow result or nil if suspended
-    def start_workflow(workflow_class, instance_id:, **input)
+    def start_workflow(workflow_class, instance_id:, sandboxed: false, parent_instance_id: nil, **input)
       # Serialize input for storage (handles typed inputs)
       serialized_input = workflow_class.serialize_input(input)
 
@@ -34,7 +34,9 @@ module Shikibu
         source_hash: workflow_class.source_hash,
         owner_service: 'default',
         input_data: serialized_input,
-        status: Status::RUNNING
+        status: Status::RUNNING,
+        sandboxed: sandboxed,
+        parent_instance_id: parent_instance_id
       )
 
       # Execute the workflow
@@ -177,6 +179,14 @@ module Shikibu
 
     private
 
+    def with_current_workflow_context(ctx)
+      previous_workflow_context = Thread.current[:shikibu_workflow_context]
+      Thread.current[:shikibu_workflow_context] = ctx
+      yield
+    ensure
+      Thread.current[:shikibu_workflow_context] = previous_workflow_context
+    end
+
     def execute_workflow(instance_id, workflow_class, input, replaying:, history_cache: {})
       lock_id = acquire_epoch_lock(instance_id, workflow_class.lock_timeout)
       # Heartbeat interrupts the run if the lease is lost (see below).
@@ -195,16 +205,19 @@ module Shikibu
         workflow.instance_variable_set(:@pending_compensations, [])
         workflow.context = ctx
 
-        # Handle typed vs untyped input
-        result = if workflow_class.typed_input?
-                   # Typed workflow: deserialize and pass single object
-                   typed_input = workflow_class.deserialize_input(input)
-                   workflow.execute(typed_input)
-                 else
-                   # Legacy: symbolize and spread as keyword args
-                   symbolized_input = symbolize_keys(input)
-                   workflow.execute(**symbolized_input)
-                 end
+        # Handle typed vs untyped input. The thread-local context identifies
+        # nested workflow starts as children of this workflow.
+        result = with_current_workflow_context(ctx) do
+          if workflow_class.typed_input?
+            # Typed workflow: deserialize and pass single object
+            typed_input = workflow_class.deserialize_input(input)
+            workflow.execute(typed_input)
+          else
+            # Legacy: symbolize and spread as keyword args
+            symbolized_input = symbolize_keys(input)
+            workflow.execute(**symbolized_input)
+          end
+        end
 
         # Serialize output
         serialized_output = workflow_class.serialize_output(result)
@@ -294,7 +307,8 @@ module Shikibu
         source_hash: workflow_class.source_hash,
         owner_service: 'default',
         input_data: signal.new_input,
-        status: Status::RUNNING
+        status: Status::RUNNING,
+        continued_from: instance_id
       )
 
       # The new instance will be picked up by the worker

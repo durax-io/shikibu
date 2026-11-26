@@ -113,17 +113,19 @@ class CrosstestSubscriber < Shikibu::Workflow
     # Convert channel_mode string to symbol
     mode = channel_mode.to_sym
 
-    $stderr.puts "[Subscriber] Subscribing to channel '#{channel}' in #{channel_mode} mode (instance: #{instance_id})"
+    warn "[Subscriber] Subscribing to channel '#{channel}' in #{channel_mode} mode (instance: #{instance_id})"
     subscribe(channel, mode: mode)
 
-    $stderr.puts "[Subscriber] Waiting for message (timeout: #{timeout_seconds}s)..."
+    warn "[Subscriber] Waiting for message (timeout: #{timeout_seconds}s)..."
 
     begin
       msg = receive(channel, timeout: timeout_seconds, mode: mode)
-      $stderr.puts "[Subscriber] Received message: #{msg.data.inspect}"
+      warn "[Subscriber] Received message: #{msg.data.inspect}"
       result[:received] = true
       result[:message] = msg.data
       result[:metadata] = msg.metadata
+    rescue Shikibu::WaitForChannelSignal, Shikibu::WaitForTimerSignal
+      raise
     rescue Shikibu::MessageTimeoutError
       result[:error] = 'timeout'
     rescue StandardError => e
@@ -148,11 +150,11 @@ class CrosstestPublisher < Shikibu::Workflow
       data: data
     }
 
-    $stderr.puts "[Publisher] Publishing message to channel '#{channel}': #{text}"
+    warn "[Publisher] Publishing message to channel '#{channel}': #{text}"
 
     begin
       publish(channel, message, metadata: metadata)
-      $stderr.puts '[Publisher] Message published successfully'
+      warn '[Publisher] Message published successfully'
       result[:published] = true
     rescue StandardError => e
       result[:error] = "publish failed: #{e.message}"
@@ -176,11 +178,11 @@ class CrosstestSendTo < Shikibu::Workflow
       data: data
     }
 
-    $stderr.puts "[SendTo] Sending direct message to instance '#{target_instance_id}' on channel '#{channel}': #{text}"
+    warn "[SendTo] Sending direct message to instance '#{target_instance_id}' on channel '#{channel}': #{text}"
 
     begin
       send_to(target_instance_id, channel, message, metadata: metadata)
-      $stderr.puts '[SendTo] Message sent successfully'
+      warn '[SendTo] Message sent successfully'
       result[:sent] = true
     rescue StandardError => e
       result[:error] = "send_to failed: #{e.message}"
@@ -231,19 +233,19 @@ app.start
 begin
   result = case options[:mode]
            when 'subscriber'
-             $stderr.puts 'Starting subscriber workflow...'
+             warn 'Starting subscriber workflow...'
              instance_id = app.start_workflow(
                CrosstestSubscriber,
                channel: options[:channel],
                timeout_seconds: options[:timeout],
                channel_mode: options[:channel_mode]
              )
-             $stderr.puts "Subscriber instance started: #{instance_id}"
+             warn "Subscriber instance started: #{instance_id}"
 
              wait_for_result(app, instance_id, options[:timeout] + 10)
 
            when 'publisher'
-             $stderr.puts 'Starting publisher workflow...'
+             warn 'Starting publisher workflow...'
              instance_id = app.start_workflow(
                CrosstestPublisher,
                channel: options[:channel],
@@ -251,12 +253,12 @@ begin
                data: options[:data],
                metadata: options[:metadata]
              )
-             $stderr.puts "Publisher instance started: #{instance_id}"
+             warn "Publisher instance started: #{instance_id}"
 
              wait_for_result(app, instance_id, 30)
 
            when 'send-to'
-             $stderr.puts 'Starting send-to workflow...'
+             warn 'Starting send-to workflow...'
              instance_id = app.start_workflow(
                CrosstestSendTo,
                target_instance_id: options[:target_instance],
@@ -265,7 +267,7 @@ begin
                data: options[:data],
                metadata: options[:metadata]
              )
-             $stderr.puts "Send-to instance started: #{instance_id}"
+             warn "Send-to instance started: #{instance_id}"
 
              wait_for_result(app, instance_id, 30)
            end

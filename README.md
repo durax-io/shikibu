@@ -382,6 +382,22 @@ publish('jobs', { task: 'send_report', user_id: 123 })
 send_to(target_instance_id, 'approval', { approved: true })
 ```
 
+### Sandboxed Actors
+
+Workflows can be started as sandboxed actors when they should receive only explicitly delegated capabilities:
+
+```ruby
+child_id = UntrustedWorkflow.start(app, sandboxed: true, input: value)
+```
+
+Sandboxing enforces three rules:
+
+- A sandboxed workflow cannot mint new capabilities with `Shikibu::Actors.issue_capability`.
+- Children started by a sandboxed workflow inherit the sandbox flag, as do `recur` continuations.
+- Only an unsandboxed parent (or an external caller) may use `sandboxed: true` for a child.
+
+Delegation itself uses the existing capability tokens: pass tokens the child needs in its input. Phase B enforcement is application-layer enforcement inside Shikibu. Code running in the worker process can still bypass it by using storage directly; database-enforced isolation such as PostgreSQL row-level security is Phase C scope.
+
 ### PostgreSQL LISTEN/NOTIFY
 
 When using PostgreSQL, Shikibu can use LISTEN/NOTIFY for real-time event delivery instead of polling:

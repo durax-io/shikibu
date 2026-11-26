@@ -33,6 +33,13 @@ RSpec.describe 'Capabilities' do
   end
 
   it 'issues and verifies tokens via the public API' do
+    storage.save_workflow_definition(
+      workflow_name: 'wf', source_hash: 'wf-hash', source_code: 'def execute; end'
+    )
+    storage.create_instance(
+      instance_id: 'cap-wf-1', workflow_name: 'wf', source_hash: 'wf-hash',
+      owner_service: 'test', input_data: {}
+    )
     ctx = Struct.new(:storage, :instance_id).new(storage, 'cap-wf-1')
     token, cap_id = Shikibu::Actors.issue_capability(ctx, 'channel_pub', 'orders')
     expect(cap_id).to start_with('cap-')

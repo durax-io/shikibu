@@ -221,6 +221,15 @@ module Shikibu
         metadata: full_metadata
       )
 
+      wake_waiting_subscribers(
+        ctx.storage,
+        channel,
+        result,
+        data,
+        full_metadata,
+        worker_id: ctx.worker_id
+      )
+
       # Call hook
       ctx.hooks&.on_event_sent&.call(channel, ctx.workflow_name, data)
 
@@ -246,11 +255,23 @@ module Shikibu
 
       enforce_channel_capability(ctx, 'channel_pub', channel, capability_token)
 
-      ctx.storage.publish_message(
+      message_id = ctx.storage.publish_message(
         channel: direct_channel,
         data: data,
         metadata: full_metadata
       )
+
+      wake_waiting_subscribers(
+        ctx.storage,
+        direct_channel,
+        message_id,
+        data,
+        full_metadata,
+        target_instance_id: target_instance_id,
+        worker_id: ctx.worker_id
+      )
+
+      message_id
     end
 
     # Receive without blocking (returns nil if no message)
@@ -288,6 +309,32 @@ module Shikibu
 
     class << self
       private
+
+      def wake_waiting_subscribers(storage, channel, message_id, data, metadata, worker_id:, target_instance_id: nil)
+        if target_instance_id
+          storage.deliver_channel_message(
+            instance_id: target_instance_id,
+            channel: channel,
+            message_id: message_id,
+            data: data,
+            metadata: metadata,
+            worker_id: worker_id
+          )
+          return
+        end
+
+        storage.find_waiting_subscriptions(channel: channel).each do |sub|
+          delivered = storage.deliver_channel_message(
+            instance_id: sub[:instance_id],
+            channel: channel,
+            message_id: message_id,
+            data: data,
+            metadata: metadata,
+            worker_id: worker_id
+          )
+          break if delivered && sub[:mode] == ChannelMode::COMPETING
+        end
+      end
 
       def validate_mode!(mode)
         return if ChannelMode::ALL.include?(mode)

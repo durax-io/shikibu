@@ -46,6 +46,11 @@ RSpec.describe 'Actor FS' do
       .to raise_error(Shikibu::FSForbiddenError)
     expect { Shikibu::FS.write(ctx, '/shared/doc', 's', 0) }
       .to raise_error(Shikibu::FSForbiddenError)
+    storage.save_workflow_definition(workflow_name: 'wf', source_hash: 'wf-hash', source_code: 'def execute; end')
+    storage.create_instance(
+      instance_id: 'actor-a', workflow_name: 'wf', source_hash: 'wf-hash',
+      owner_service: 'test', input_data: {}
+    )
     token, = Shikibu::Actors.issue_capability(ctx, 'fs_write', '/shared/')
     Shikibu::FS.write(ctx, '/shared/doc', 's', 0, capability_token: token)
     data, = Shikibu::FS.read(other, '/shared/doc')

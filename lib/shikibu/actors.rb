@@ -55,6 +55,10 @@ module Shikibu
     def issue_capability(ctx, kind, target, expires_at: nil)
       raise ArgumentError, "unknown capability kind: #{kind}" unless CAPABILITY_KINDS.include?(kind)
 
+      instance = ctx.storage.get_instance(ctx.instance_id)
+      raise ArgumentError, "workflow instance #{ctx.instance_id} not found" unless instance
+      raise SandboxedError, "sandboxed workflow #{ctx.instance_id} cannot issue capabilities" if instance[:sandboxed]
+
       secret = SecureRandom.hex(24)
       cap_id = "cap-#{SecureRandom.uuid}"
       ctx.storage.grant_capability(

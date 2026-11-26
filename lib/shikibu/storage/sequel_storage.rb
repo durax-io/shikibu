@@ -124,8 +124,23 @@ module Shikibu
         source_hash:,
         owner_service:,
         input_data:,
-        status: Status::RUNNING
+        status: Status::RUNNING,
+        continued_from: nil,
+        sandboxed: false,
+        parent_instance_id: nil
       )
+        unless sandboxed
+          [parent_instance_id, continued_from].compact.uniq.each do |parent_id|
+            parent_sandboxed = @db[:workflow_instances].where(instance_id: parent_id).get(:sandboxed)
+            raise ArgumentError, "parent instance #{parent_id} not found" if parent_sandboxed.nil?
+
+            if parent_sandboxed.to_i != 0
+              sandboxed = true
+              break
+            end
+          end
+        end
+
         @db[:workflow_instances].insert(
           instance_id: instance_id,
           workflow_name: workflow_name,
@@ -134,6 +149,8 @@ module Shikibu
           framework: FRAMEWORK,
           status: status,
           input_data: serialize_json(input_data),
+          continued_from: continued_from,
+          sandboxed: sandboxed ? 1 : 0,
           started_at: current_timestamp,
           updated_at: current_timestamp
         )
@@ -500,7 +517,9 @@ module Shikibu
 
       def find_timed_out_subscriptions(limit: 100)
         now = Time.now
+        ruby_instances = @db[:workflow_instances].where(framework: 'ruby').select(:instance_id)
         @db[:channel_subscriptions]
+          .where(instance_id: ruby_instances)
           .where { timeout_at <= now }
           .where { Sequel.~(timeout_at: nil) }
           .limit(limit)
@@ -759,6 +778,7 @@ module Shikibu
           status: row[:status],
           current_activity_id: row[:current_activity_id],
           continued_from: row[:continued_from],
+          sandboxed: row[:sandboxed].to_i != 0,
           started_at: row[:started_at],
           updated_at: row[:updated_at],
           input_data: parse_json(row[:input_data]),

@@ -152,6 +152,38 @@ RSpec.describe Shikibu::Channels do
       expect(metadata[:source_workflow]).to eq('test_workflow')
       expect(metadata[:custom]).to eq('value')
     end
+
+    it 'immediately wakes a waiting subscriber' do
+      subscriber_id = 'waiting-subscriber-instance'
+      storage.create_instance(
+        instance_id: subscriber_id,
+        workflow_name: 'test_workflow',
+        source_hash: 'abc123',
+        owner_service: 'test-service',
+        input_data: {}
+      )
+      subscriber_ctx = Shikibu::WorkflowContext.new(
+        instance_id: subscriber_id,
+        workflow_name: 'test_workflow',
+        worker_id: 'worker-subscriber',
+        storage: storage
+      )
+      described_class.subscribe(subscriber_ctx, 'events', mode: :broadcast)
+      storage.db[:channel_subscriptions]
+             .where(instance_id: subscriber_id, channel: 'events')
+             .update(activity_id: 'receive:events:1', timeout_at: Time.now + 60)
+
+      described_class.publish(ctx, 'events', { type: 'created' })
+
+      history = storage.get_history(subscriber_id)
+      received = history.find { |event| event[:event_type] == Shikibu::EventType::CHANNEL_MESSAGE_RECEIVED }
+      expect(received).not_to be_nil
+      expect(received[:data][:data]).to eq({ type: 'created' })
+      subscription = storage.db[:channel_subscriptions]
+                            .where(instance_id: subscriber_id, channel: 'events')
+                            .first
+      expect(subscription[:activity_id]).to be_nil
+    end
   end
 
   describe '.try_receive' do

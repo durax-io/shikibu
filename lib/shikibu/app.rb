@@ -128,10 +128,24 @@ module Shikibu
     # @param instance_id [String, nil] Optional custom instance ID
     # @param input [Hash] Input parameters
     # @return [String] Instance ID
-    def start_workflow(workflow_class, instance_id: nil, **input)
+    def start_workflow(workflow_class, instance_id: nil, sandboxed: false, **input)
       instance_id ||= SecureRandom.uuid
+      parent_ctx = Thread.current[:shikibu_workflow_context]
+      parent_instance_id = parent_ctx&.instance_id
+      if sandboxed && parent_instance_id
+        parent = @storage.get_instance(parent_instance_id)
+        if parent && parent[:sandboxed]
+          raise SandboxedError, 'sandboxed workflows cannot use the sandboxed spawn option'
+        end
+      end
 
-      @replay_engine.start_workflow(workflow_class, instance_id: instance_id, **input)
+      @replay_engine.start_workflow(
+        workflow_class,
+        instance_id: instance_id,
+        sandboxed: sandboxed,
+        parent_instance_id: parent_instance_id,
+        **input
+      )
 
       instance_id
     rescue WaitForTimerSignal, WaitForChannelSignal

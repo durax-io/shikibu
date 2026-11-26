@@ -64,6 +64,7 @@ example_id                                             | status | run_time      
 ./spec/shikibu/channels_spec.rb[1:4:1]                 | passed | 0.01896 seconds |
 ./spec/shikibu/channels_spec.rb[1:5:1]                 | passed | 0.01835 seconds |
 ./spec/shikibu/channels_spec.rb[1:5:2]                 | passed | 0.01977 seconds |
+./spec/shikibu/channels_spec.rb[1:5:3]                 | passed | 0.02704 seconds |
 ./spec/shikibu/channels_spec.rb[1:6:1]                 | passed | 0.01996 seconds |
 ./spec/shikibu/channels_spec.rb[1:6:2]                 | passed | 0.02134 seconds |
 ./spec/shikibu/channels_spec.rb[1:7:1]                 | passed | 0.02081 seconds |
@@ -135,6 +136,11 @@ example_id                                             | status | run_time      
 ./spec/shikibu/retry_policy_spec.rb[1:3:2]             | passed | 0.00003 seconds |
 ./spec/shikibu/retry_policy_spec.rb[1:4:1]             | passed | 0.00002 seconds |
 ./spec/shikibu/retry_policy_spec.rb[1:5:1]             | passed | 0.00002 seconds |
+./spec/shikibu/sandboxed_spec.rb[1:1]                  | passed | 0.00421 seconds |
+./spec/shikibu/sandboxed_spec.rb[1:2]                  | passed | 0.00483 seconds |
+./spec/shikibu/sandboxed_spec.rb[1:3]                  | passed | 0.00617 seconds |
+./spec/shikibu/sandboxed_spec.rb[1:4]                  | passed | 0.00512 seconds |
+./spec/shikibu/sandboxed_spec.rb[1:5]                  | passed | 5 seconds       |
 ./spec/shikibu/storage/sequel_storage_spec.rb[1:1:1]   | passed | 0.03085 seconds |
 ./spec/shikibu/storage/sequel_storage_spec.rb[1:2:1]   | passed | 0.02865 seconds |
 ./spec/shikibu/storage/sequel_storage_spec.rb[1:2:2]   | passed | 0.0283 seconds  |
@@ -162,6 +168,7 @@ example_id                                             | status | run_time      
 ./spec/shikibu/storage/sequel_storage_spec.rb[1:8:3:3] | passed | 0.02903 seconds |
 ./spec/shikibu/storage/sequel_storage_spec.rb[1:8:4:1] | passed | 0.02698 seconds |
 ./spec/shikibu/storage/sequel_storage_spec.rb[1:8:4:2] | passed | 0.0282 seconds  |
+./spec/shikibu/storage/sequel_storage_spec.rb[1:9:1]   | passed | 0.02206 seconds |
 ./spec/shikibu/supervisor_spec.rb[1:1]                 | passed | 55.76 seconds   |
 ./spec/shikibu/supervisor_spec.rb[1:2]                 | passed | 53.48 seconds   |
 ./spec/shikibu/supervisor_spec.rb[1:3]                 | passed | 16.7 seconds    |

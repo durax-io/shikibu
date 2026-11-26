@@ -552,4 +552,39 @@ RSpec.describe Shikibu::Storage::SequelStorage do
       end
     end
   end
+
+  describe '#find_timed_out_subscriptions' do
+    it 'returns only subscriptions owned by ruby framework instances' do
+      storage.save_workflow_definition(
+        workflow_name: 'test_workflow',
+        source_hash: 'abc123',
+        source_code: 'def execute; end'
+      )
+
+      %w[ruby-instance python-instance].each do |instance_id|
+        storage.create_instance(
+          instance_id: instance_id,
+          workflow_name: 'test_workflow',
+          source_hash: 'abc123',
+          owner_service: 'test-service',
+          input_data: {}
+        )
+        storage.subscribe_to_channel(
+          instance_id: instance_id,
+          channel: 'cross-language-events',
+          mode: 'broadcast',
+          activity_id: 'receive:cross-language-events:1',
+          timeout_at: Time.now - 1
+        )
+      end
+      storage.db[:workflow_instances]
+             .where(instance_id: 'python-instance')
+             .update(framework: 'python')
+
+      rows = storage.find_timed_out_subscriptions
+
+      expect(rows.map { |row| row[:instance_id] }).to include('ruby-instance')
+      expect(rows.map { |row| row[:instance_id] }).not_to include('python-instance')
+    end
+  end
 end

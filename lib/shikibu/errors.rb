@@ -70,6 +70,9 @@ module Shikibu
     end
   end
 
+  # Raised when a sandboxed workflow attempts a forbidden operation
+  class SandboxedError < Error; end
+
   # Raised when a fenced write detects the lock epoch is no longer held
   class LockLostError < Error
     def initialize(instance_id)
