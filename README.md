@@ -28,6 +28,7 @@ Shikibu is a Ruby port of [Edda](https://github.com/i2y/edda) (Python), providin
 - ☁️ **CloudEvents Support**: Native support for CloudEvents protocol via Rack middleware
 - ⏱️ **Event & Timer Waiting**: Free up worker resources while waiting for events or timers
 - 📬 **Channel-based Messaging**: Actor-model style communication with competing and broadcast modes
+- 🧩 **Actor OS Primitives**: Names, monitors, capabilities and sealed channels, tasks, an actor filesystem and supervision trees, shared with Romancy (Go) and Edda (Python)
 - 📡 **PostgreSQL LISTEN/NOTIFY**: Real-time event delivery without polling
 - 🌍 **Rack Integration**: Works with Rails, Sinatra, Hanami, and any Rack-compatible framework
 - 🔧 **Sidekiq/ActiveJob**: Background worker integration for Rails applications
@@ -133,6 +134,14 @@ gem install shikibu
 | **MySQL** | Production, multi-process/multi-pod | ✅ Yes | ✅ Yes (8.0+) |
 
 **Important**: For multi-process or multi-pod deployments (K8s, Docker Compose with multiple replicas), use PostgreSQL or MySQL.
+
+### Database Notes
+
+- **MySQL** sessions run at `READ COMMITTED`, and the UTC session time zone and the isolation level are set on every connection.
+- MySQL compares identifiers with the database collation. The default `utf8mb4_0900_ai_ci` ignores case and accents, so `Orders` and `orders` are the same channel. For exact matching, create the database with `utf8mb4_0900_bin`. Never change the collation of single columns.
+- Migration `20261208000000_widen_actor_owner_columns` widens the MySQL instance-id columns of the actor tables to `VARCHAR(255)`.
+- File-backed **SQLite** databases run in WAL mode. `-wal` and `-shm` files appear next to the database (add `*.db-wal` and `*.db-shm` to `.gitignore` if it lives in a repository). WAL does not work on network filesystems. An activity that hits a SQLite write conflict is restarted in a new transaction; this does not count as a retry.
+- Timers and receive timeouts never fire before their deadline. SQLite and MySQL store whole seconds, so a deadline is rounded up.
 
 ### Database Drivers
 
@@ -251,6 +260,8 @@ Shikibu ensures workflow progress is never lost through **deterministic replay**
 - Workflows can survive **arbitrary crashes**
 - No manual checkpoint management required
 
+**Recurrence**: `recur(...)` archives the instance's history, clears its subscriptions, timers, group memberships and registered compensations, stores the new input and continues **on the same instance id**. Between iterations the status is `recurred`; the instance counts as alive (no DOWN message, its name stays registered). Names, monitors, issued capabilities, tasks, the actor filesystem and the sandbox flag survive. A broadcast channel that is subscribed to again continues after the last delivered message. There is no `continued_from` chain. A supervisor's id and its children's ids stay stable across recurs.
+
 ### Compensation (Saga Pattern)
 
 When a workflow fails, Shikibu automatically executes compensation functions for **already-executed activities in reverse order**:
@@ -291,6 +302,8 @@ class OrderSaga < Shikibu::Workflow
   end
 end
 ```
+
+**Cancelling**: `app.cancel_workflow(instance_id)` cancels `running`, `waiting_*` and `recurred` instances and returns `true`. An instance that is running its compensations (`compensating`) cannot be cancelled: the call returns `false` and the compensations run to the end.
 
 ### Event & Timer Waiting
 
@@ -382,6 +395,58 @@ publish('jobs', { task: 'send_report', user_id: 123 })
 send_to(target_instance_id, 'approval', { approved: true })
 ```
 
+Called from workflow code, `publish` and `send_to` are recorded steps: a replay does not publish again. Once a `channel_pub` or `channel_sub` capability is issued for a channel, publishing or receiving on it (including its direct channels) requires the token, passed as `capability_token:`.
+
+- An expired grant still keeps the channel sealed: the expired token is rejected, and the cleanup never removes the newest grant of a channel.
+- Only the instance that issued a capability can revoke it, and only the holder of a name can unregister it (`Shikibu::NotOwnerError`). An unknown id or an unbound name is a no-op. `issue_capability(ctx, kind, target, expires_at: time)` issues an expiring capability.
+- With a capability key (`Shikibu::App.new(capability_key: '...')` or the `DURAX_CAPABILITY_KEY` environment variable) the token is `HMAC-SHA256(key, capability_id)` and is never written to history. Without a key the token is in the history in plain text. Use the same key on every worker and do not change it while instances that issued capabilities are alive.
+- CloudEvents posted to a sealed channel need the token in the `capabilitytoken` extension attribute (binary mode: `ce-capabilitytoken` header). Otherwise the response is HTTP 403 and nothing is published.
+- `read_channel_since(ctx, channel, message_id)` raises `Shikibu::CursorNotFoundError` when the cursor message is not on that channel. `read_channel_after(ctx, channel, after_id)` reads after a numeric message `id` (`0` reads from the start) and keeps working after the cursor message is deleted. Returned messages carry `id` and `message_id`.
+- Another instance's direct channel (`channel:{other_instance_id}`) is private: subscribing to, receiving from or reading it raises `Shikibu::ChannelPermissionError` whatever the seal state. Sending to it (`send_to`, a targeted CloudEvent) is allowed.
+
+### Actor Primitives
+
+Workflows double as actors of a kernel shared with Romancy and Edda (same schema, same semantics):
+
+- **`Shikibu::Actors`**: `register_name`, `unregister_name`, `whereis`, `monitor`, `unmonitor`, `issue_capability`, `check_capability`, `revoke_capability`
+- **`Shikibu::Tasks`**: `post_task`, `claim_task`, `complete_task`, `fail_task`, `list_tasks`, `wait_task`, `wait_any_task`, `read_channel_since`, `read_channel_after`
+- **`Shikibu::FS`** (inside activities only): `read`, `write`, `list`, `delete`
+- **`Shikibu::Blobs`**: `store_payload`, `load_payload`, `stat_payload`
+- **`Shikibu::Supervisor`** (`require 'shikibu/supervisor'`): `define`, `ChildSpec`, strategies `ONE_FOR_ONE` / `ONE_FOR_ALL` / `REST_FOR_ONE`, restart modes `PERMANENT` / `TRANSIENT` / `TEMPORARY`
+
+```ruby
+require 'shikibu/supervisor'
+
+class Watcher < Shikibu::Workflow
+  workflow_name 'watcher'
+
+  def execute
+    target = Shikibu::Actors.whereis(ctx, 'ingest')
+    return { status: 'not running' } unless target
+
+    # The DOWN message arrives on this instance's direct channel
+    subscribe('down', mode: :direct)
+    Shikibu::Actors.monitor(ctx, target, 'down')
+    down = receive('down', mode: :direct)
+    { status: down[:status] } # 'completed', 'failed' or 'cancelled'
+  end
+end
+
+PipelineSup = Shikibu::Supervisor.define(
+  'pipeline-sup',
+  strategy: Shikibu::Supervisor::ONE_FOR_ONE,
+  max_restarts: 5,
+  within_seconds: 60,
+  children: [
+    Shikibu::Supervisor::ChildSpec.new(name: 'ingest', workflow: 'ingest',
+                                       restart: Shikibu::Supervisor::PERMANENT)
+  ]
+)
+# PipelineSup.start(app)
+```
+
+Called from workflow code, every primitive is a recorded step: a replay returns the recorded outcome, errors included, instead of running it again. A primitive with a side effect first proves that the run still holds the instance lock, so a run that lost its lease applies nothing. Such a run is aborted: it is not failed and nothing is compensated, and a later run replays the instance. Workflow code sees `Shikibu::RunAbortedError`, which derives from `Exception` (not `StandardError`), so `rescue => e` does not catch it. Do not rescue it. The same happens when the worker shuts down or a database error hits a kernel primitive; the instance stays `running`. Only kernel errors that carry a code (`task_conflict`, `task_not_found`, `actor_name_taken`, `fs_conflict`, `sandboxed`, `channel_forbidden`, `not_owner`, `cursor_not_found`, `invalid_argument`) are recorded as step results. Task handlers and supervised children are at-least-once and must be idempotent.
+
 ### Sandboxed Actors
 
 Workflows can be started as sandboxed actors when they should receive only explicitly delegated capabilities:
@@ -393,10 +458,10 @@ child_id = UntrustedWorkflow.start(app, sandboxed: true, input: value)
 Sandboxing enforces three rules:
 
 - A sandboxed workflow cannot mint new capabilities with `Shikibu::Actors.issue_capability`.
-- Children started by a sandboxed workflow inherit the sandbox flag, as do `recur` continuations.
+- Children started by a sandboxed workflow inherit the sandbox flag; a sandboxed instance keeps the flag across `recur` iterations (the instance id does not change).
 - Only an unsandboxed parent (or an external caller) may use `sandboxed: true` for a child.
 
-Delegation itself uses the existing capability tokens: pass tokens the child needs in its input. Phase B enforcement is application-layer enforcement inside Shikibu. Code running in the worker process can still bypass it by using storage directly; database-enforced isolation such as PostgreSQL row-level security is Phase C scope.
+Delegation itself uses the existing capability tokens: pass tokens the child needs in its input. Shikibu itself enforces these rules. Code running in the worker process that uses the storage directly can bypass them, and Shikibu does not provide database-level isolation (for example PostgreSQL row-level security).
 
 ### PostgreSQL LISTEN/NOTIFY
 
@@ -487,6 +552,7 @@ app = Shikibu::App.new(
 - Each workflow instance runs on only one worker at a time
 - Automatic stale lock cleanup (5-minute timeout)
 - Crashed workflows automatically resume on any available worker
+- A worker claims only instances of the workflows it has registered, so register the same workflows on every worker that should be able to resume them
 
 ## Cross-Framework Compatibility
 

@@ -16,7 +16,7 @@ Channels enable:
 | Mode | Constant | Description |
 |------|----------|-------------|
 | Broadcast | `ChannelMode::BROADCAST` | All subscribers receive the message |
-| Competing | `ChannelMode::COMPETING` | Only one subscriber receives (round-robin) |
+| Competing | `ChannelMode::COMPETING` | Each message goes to exactly one subscriber |
 | Direct | `ChannelMode::DIRECT` | Send to a specific instance |
 
 ## Basic Usage
@@ -30,9 +30,9 @@ def execute(worker_id:)
 
   loop do
     # Wait for a message (with timeout)
-    message = receive('jobs', timeout: 60)
-
-    if message.nil?
+    message = begin
+      receive('jobs', timeout: 60)
+    rescue Shikibu::MessageTimeoutError
       # Timeout - check if should continue
       next if should_continue?
       break
@@ -109,14 +109,19 @@ class OrderWorker < Shikibu::Workflow
   def execute(worker_id:)
     subscribe('order_queue', mode: :competing)
 
-    while (message = receive('order_queue', timeout: 30))
+    loop do
+      message = receive('order_queue', timeout: 30)
       activity :process do
         process_order(message[:order_id])
       end
     end
+  rescue Shikibu::MessageTimeoutError
+    { status: 'idle' } # No order for 30 seconds
   end
 end
 ```
+
+Receiving consumes the message: the claim, the history record and the removal of the message commit in one transaction, so at most one subscriber gets each message. Messages published while no subscriber is waiting stay in the channel until one receives them.
 
 ## Direct Messaging
 
@@ -245,17 +250,57 @@ def execute(...)
   # Wait up to 60 seconds for a message
   message = receive('jobs', timeout: 60)
 
-  if message.nil?
-    # Timeout occurred
-    activity :handle_timeout do
-      NotificationService.alert('No jobs received in 60 seconds')
-    end
-    return { status: 'timeout' }
-  end
-
   # Process message
-  { status: 'processed', message: message }
+  { status: 'processed', message: message.data }
+rescue Shikibu::MessageTimeoutError
+  # Timeout occurred
+  activity :handle_timeout do
+    NotificationService.alert('No jobs received in 60 seconds')
+  end
+  { status: 'timeout' }
 end
+```
+
+`receive` raises `Shikibu::MessageTimeoutError` when the timeout expires; it never returns `nil`. The timeout is recorded, so a replay raises it again at the same point. Use `try_receive` for a non-blocking check that returns `nil`.
+
+## Replay Safety
+
+Called from workflow code, `publish`, `send_to` and `try_receive` are recorded steps. They run once, and a replay returns the recorded result instead of publishing or reading again. A run that lost its lock to another worker publishes nothing: the run is aborted (`Shikibu::RunAbortedError`, which derives from `Exception`, so `rescue => e` does not catch it; do not rescue it), and a later run replays the instance. Inside an `activity` block they run directly, and the activity is what is recorded; waiting subscribers are woken after the activity commits.
+
+## Sealed Channels
+
+A channel is open until a `channel_pub` or `channel_sub` capability is issued for it. From then on, publishing (or receiving) on it needs a valid token, passed as `capability_token:`:
+
+```ruby
+def execute(sub_token:)
+  pub_token, _capability_id = Shikibu::Actors.issue_capability(ctx, 'channel_pub', 'orders')
+  publish('orders', { order_id: 'A-1' }, capability_token: pub_token)
+
+  # Receivers pass a channel_sub token the same way
+  message = receive('orders', capability_token: sub_token)
+  { order: message.data }
+end
+```
+
+The seal also covers the direct channels under that name (`orders:<instance_id>`), so `send_to(target, 'orders', data)` needs the token too. A refused operation raises `Shikibu::ChannelPermissionError`. For `publish`, `send_to` and `try_receive` the refusal is recorded, so a replay raises it again.
+
+A direct channel of another instance (`orders:{other_instance_id}`) is private: subscribing to, receiving from or reading it raises `Shikibu::ChannelPermissionError` whatever the seal state. Sending to it with `send_to` is allowed.
+
+### Capabilities
+
+- An expired grant still keeps the channel sealed: the expired token is rejected, and the cleanup never removes the newest grant of a channel.
+- Only the instance that issued a capability can revoke it (`Shikibu::Actors.revoke_capability`), and only the holder of a name can unregister it; others get `Shikibu::NotOwnerError`. An unknown id or an unbound name is a no-op.
+- `issue_capability(ctx, kind, target, expires_at: time)` issues an expiring capability.
+- With a capability key (`Shikibu::App.new(capability_key: '...')` or the `DURAX_CAPABILITY_KEY` environment variable) tokens are `HMAC-SHA256(key, capability_id)` and are never written to history. Without a key the token is in the history in plain text. Use the same key on every worker and do not change it while instances that issued capabilities are alive.
+- CloudEvents posted to a sealed channel need the token in the `capabilitytoken` attribute; see the [Rack page](../integrations/rack.md).
+
+### Cursor Reads
+
+`Shikibu::Tasks.read_channel_since(ctx, channel, message_id)` returns the messages after the cursor message and raises `Shikibu::CursorNotFoundError` when that message is not on the channel. `Shikibu::Tasks.read_channel_after(ctx, channel, after_id)` reads after a numeric message id (an Integer; `0` reads from the start) and keeps working after the cursor message is deleted. Returned messages carry `id` and `message_id`.
+
+```ruby
+messages = Shikibu::Tasks.read_channel_after(ctx, 'orders', 0)
+next_cursor = messages.last[:id] unless messages.empty?
 ```
 
 ## Use Cases

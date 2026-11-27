@@ -130,6 +130,7 @@ graph TB
 
 - Multiple workers can run simultaneously across different pods/servers
 - Each workflow instance runs on only one worker at a time (automatic coordination)
+- A worker claims only instances of the workflows it has registered
 - `wait_event()` and `sleep()` free up worker resources while waiting
 - Automatic crash recovery with stale lock cleanup and workflow auto-resume
 

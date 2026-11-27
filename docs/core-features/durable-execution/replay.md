@@ -247,6 +247,12 @@ Shikibu records various event types:
 | `CompensationExecuted` | Compensation ran successfully |
 | `CompensationFailed` | Compensation failed |
 
+## Aborted Runs
+
+A run that loses its lock, is shut down, or hits a database error inside a kernel primitive is aborted. It is not failed and nothing is compensated; the instance stays `running` and a later run replays it. Workflow code sees `Shikibu::RunAbortedError`, which derives from `Exception`, so `rescue => e` does not swallow it. Do not rescue it.
+
+Only kernel errors that carry a code are recorded as step results: `task_conflict`, `task_not_found`, `actor_name_taken`, `fs_conflict`, `sandboxed`, `channel_forbidden`, `not_owner`, `cursor_not_found` and `invalid_argument`. A replay raises the recorded error again. An activity that gives up is recorded as failed (`ActivityFailed`) and a replay raises the recorded error.
+
 ## Debugging Replay Issues
 
 ### Symptom: "Activity ID mismatch"

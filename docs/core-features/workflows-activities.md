@@ -306,7 +306,20 @@ Status values:
 | `waiting_for_timer` | Waiting for timer |
 | `waiting_for_message` | Waiting for channel message |
 | `compensating` | Running compensations |
+| `recurred` | Between `recur` iterations (same instance id) |
 | `cancelled` | Cancelled by user |
+
+## Long-Running Loops with `recur`
+
+`recur(...)` archives the history, clears the subscriptions, timers, group memberships and registered compensations, stores the new input and continues **on the same instance id**. The status is `recurred` between iterations, and the instance counts as alive: no DOWN message is sent and its registered name stays. Names, monitors, issued capabilities, tasks, the actor filesystem and the sandbox flag survive. A broadcast channel that is subscribed to again continues after the last delivered message. There is no `continued_from` chain.
+
+## Cancelling
+
+`app.cancel_workflow(instance_id)` cancels `running`, `waiting_*` and `recurred` instances. An instance in `compensating` status cannot be cancelled: the call returns `false` and the compensations run to the end.
+
+## Standalone Activities
+
+`Shikibu::Activity#call` follows the same rules as `activity(...)` inside a workflow: an activity that gives up is recorded as failed, a storage error aborts the run, and a SQLite write conflict restarts the attempt in a new transaction.
 
 ## Best Practices
 

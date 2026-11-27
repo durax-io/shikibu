@@ -20,6 +20,8 @@ During waiting, the workflow:
 
 ## sleep(seconds)
 
+Timers and receive timeouts never fire before their deadline. SQLite and MySQL store whole seconds, so a deadline is rounded up.
+
 Wait for a relative duration:
 
 ```ruby
@@ -283,7 +285,7 @@ def execute(subscription_id:, renewal_date:)
   end
 
   if renewed
-    # Schedule next renewal (recursive workflow)
+    # Schedule next renewal (recur continues on the same instance id)
     next_date = renewal_date + 365 * 24 * 60 * 60
     recur(subscription_id: subscription_id, renewal_date: next_date)
   end

@@ -76,6 +76,13 @@ Shikibu.configure do |config|
 end
 ```
 
+### Database Notes
+
+- MySQL sessions run at `READ COMMITTED`; the UTC session time zone and the isolation level are set on every connection.
+- MySQL compares identifiers with the database collation. The default `utf8mb4_0900_ai_ci` ignores case and accents, so `Orders` and `orders` are the same channel. For exact matching create the database with `utf8mb4_0900_bin`. Never change the collation of single columns.
+- Migration `20261208000000_widen_actor_owner_columns` widens the MySQL instance-id columns of the actor tables to `VARCHAR(255)`.
+- File-backed SQLite databases run in WAL mode: `-wal` and `-shm` files appear next to the database (add `*.db-wal` and `*.db-shm` to `.gitignore` if it lives in a repository). WAL does not work on network filesystems. An activity that hits a SQLite write conflict is restarted in a new transaction; this does not count as a retry.
+
 ## Database Migrations
 
 Shikibu can automatically create the required database tables:

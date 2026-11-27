@@ -181,6 +181,10 @@ def execute(order_id:)
 end
 ```
 
+## Failures and Transactions
+
+An activity that gives up (a `Shikibu::TerminalError` or retries exhausted) is recorded as failed, also when it is transactional. A replay raises the recorded error instead of running the activity again. Each attempt runs in its own transaction, so a failed attempt leaves no writes behind. A SQLite write conflict restarts the attempt in a new transaction and does not count as a retry.
+
 ## Retry Hooks
 
 Monitor retry behavior with hooks:

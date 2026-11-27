@@ -44,6 +44,8 @@ stateDiagram-v2
     waiting_for_timer --> running: timer expired
     waiting_for_message --> running: message received
     running --> compensating: failure + on_failure
+    running --> recurred: recur()
+    recurred --> running: next iteration (same instance id)
     compensating --> failed: compensation done
 ```
 

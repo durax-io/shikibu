@@ -100,6 +100,14 @@ class OrderSaga < Shikibu::Workflow
 end
 ```
 
+## Cancelling
+
+An instance that is running its compensations (`compensating`) cannot be cancelled: `cancel_workflow` returns `false` and the compensations run to the end. `running`, `waiting_*` and `recurred` instances can be cancelled.
+
+## Aborted Runs
+
+A run that loses its lock, is shut down, or hits a database error inside a kernel primitive is aborted (`Shikibu::RunAbortedError`, which derives from `Exception`; do not rescue it). The instance is not failed and nothing is compensated: it stays `running` and a later run replays it.
+
 ## Crash Recovery
 
 Compensations are persisted to the database, enabling recovery after crashes:

@@ -143,12 +143,23 @@ class OrderEventHandler < Shikibu::Workflow
 end
 ```
 
+### Sealed Channels
+
+If the destination channel (the event `type`, or `type:{instance_id}` for a targeted event) is sealed by a `channel_pub` capability, the event needs a valid token in the `capabilitytoken` extension attribute. In binary mode send it as the `ce-capabilitytoken` header. Without a valid token the endpoint answers HTTP 403 and publishes nothing:
+
+```json
+{"error": "...", "error_type": "Forbidden", "retryable": false}
+```
+
+The attribute is not stored with the event.
+
 ## Response Codes
 
 | Code | Meaning |
 |------|---------|
 | 200 | Event accepted and processed |
 | 400 | Invalid CloudEvents format |
+| 403 | Sealed channel and no valid `capabilitytoken` |
 | 500 | Internal error |
 
 ## Path Configuration
