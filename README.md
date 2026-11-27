@@ -259,6 +259,7 @@ Shikibu ensures workflow progress is never lost through **deterministic replay**
 - Activities execute **exactly once** (results cached in history)
 - Workflows can survive **arbitrary crashes**
 - No manual checkpoint management required
+- An activity called inside another activity runs as part of the outer activity and is not recorded separately
 
 **Recurrence**: `recur(...)` archives the instance's history, clears its subscriptions, timers, group memberships and registered compensations, stores the new input and continues **on the same instance id**. Between iterations the status is `recurred`; the instance counts as alive (no DOWN message, its name stays registered). Names, monitors, issued capabilities, tasks, the actor filesystem and the sandbox flag survive. A broadcast channel that is subscribed to again continues after the last delivered message. There is no `continued_from` chain. A supervisor's id and its children's ids stay stable across recurs.
 

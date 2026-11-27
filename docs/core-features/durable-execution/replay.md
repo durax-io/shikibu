@@ -164,7 +164,7 @@ end
 
 ## Activity ID Generation
 
-Activity IDs ensure correct result matching during replay:
+Activity IDs ensure correct result matching during replay. An activity called inside another activity's body takes no ID. It is part of the outer activity.
 
 ```ruby
 def execute(...)

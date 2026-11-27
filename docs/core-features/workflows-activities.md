@@ -58,6 +58,8 @@ activity :process do ... end      # ID: "process:1"
 activity :fetch_data do ... end   # ID: "fetch_data:2"
 ```
 
+An activity called inside another activity's body takes no ID. It is part of the outer activity.
+
 ### Activity Results
 
 Activities can return any serializable value:
@@ -76,6 +78,40 @@ end
 # Return an array
 items = activity :list_items do
   [1, 2, 3]
+end
+```
+
+## Calling an Activity from Another Activity
+
+An activity can call another activity. The nested call is not a separate activity. It runs directly as part of the outer activity. If the outer attempt has a transaction, the nested call uses it too.
+
+The nested call takes no activity ID. It writes no history entry. Its own retry policy does not apply. No activity hooks run for it. An error it raises is an error of the outer attempt. The outer activity's retry policy handles that error. The same rule applies inside a compensation. It also applies to `Shikibu::Activity#call`.
+
+```ruby
+def execute(order_id:)
+  activity :prepare_order, retry_policy: Shikibu::RetryPolicy.new(max_attempts: 2) do
+    total = activity :calculate_total do
+      OrderService.calculate_total(order_id)
+    end
+
+    OrderService.prepare(order_id, total)
+  end
+end
+```
+
+Here `calculate_total` runs inside `prepare_order`. Only `prepare_order:1` is recorded. If either part fails, the whole `prepare_order` attempt is retried.
+
+This is a change for code that used nested calls before. The inner retry policy no longer applies. The nested call is no longer a separate history entry. History already written with nested activity records is left as it is. When you want two separately recorded and retried steps, call both activities from the workflow:
+
+```ruby
+def execute(order_id:)
+  total = activity :calculate_total do
+    OrderService.calculate_total(order_id)
+  end
+
+  activity :prepare_order do
+    OrderService.prepare(order_id, total)
+  end
 end
 ```
 

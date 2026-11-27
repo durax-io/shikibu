@@ -79,6 +79,8 @@ activity :step_b do ... end  # activity_id = "step_b:1"
 activity :step_a do ... end  # activity_id = "step_a:2"
 ```
 
+An activity called inside another activity's body takes no ID. It is part of the outer activity.
+
 ## Deterministic Replay
 
 When a workflow resumes after a crash, Shikibu replays the workflow code:
