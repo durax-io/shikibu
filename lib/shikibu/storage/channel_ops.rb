@@ -14,35 +14,7 @@ module Shikibu
       OUTBOX_CLAIM_STALE_SECONDS = 300
 
       def claim_message(message_id:, instance_id:)
-        now = current_timestamp
-        stale_before = now - ChannelOps::CHANNEL_CLAIM_STALE_SECONDS
-        terminal_owners = @db[:workflow_instances]
-                          .where(status: %w[completed failed cancelled])
-                          .select(:instance_id)
-
-        # Takeover path: same instance (idempotent, refreshes claimed_at),
-        # stale claim, or claim owned by a terminal workflow instance.
-        taken = @db[:channel_message_claims]
-                .where(message_id: message_id)
-                .where(
-                  Sequel.|(
-                    { instance_id: instance_id },
-                    Sequel.lit('claimed_at < ?', stale_before),
-                    Sequel.lit('instance_id IN ?', terminal_owners)
-                  )
-                )
-                .update(instance_id: instance_id, claimed_at: now)
-        return true if taken.positive?
-
-        # Fresh claim (no existing row)
-        @db[:channel_message_claims].insert(
-          message_id: message_id,
-          instance_id: instance_id,
-          claimed_at: now
-        )
-        true
-      rescue Sequel::UniqueConstraintViolation
-        false
+        claim_message_in_transaction(message_id: message_id, instance_id: instance_id)
       end
 
       def get_next_message(channel:, mode:, instance_id:, cursor_id: nil)
@@ -54,69 +26,57 @@ module Shikibu
         end
       end
 
-      # Deliver a channel message directly to a specific workflow instance
-      # Used for Point-to-Point delivery (e.g., shikibuinstanceid targeting)
-      # @param instance_id [String] Target workflow instance ID
-      # @param channel [String] Channel name (event type)
-      # @param message_id [String] Message ID
-      # @param data [Object] Message data
-      # @param metadata [Hash] Message metadata
-      # @param worker_id [String] Worker ID for locking
-      # @return [Hash, nil] Delivery result or nil if delivery failed
-      def deliver_channel_message(instance_id:, channel:, message_id:, data:, metadata:, worker_id:)
-        # Try to acquire lock on the workflow instance
-        return nil unless try_acquire_lock(instance_id, worker_id)
+      # Deliver a pending channel message to an instance waiting on channel,
+      # under the instance lock (fresh epoch identity) with fenced writes.
+      # Only a registered wait takes a message: the instance must be
+      # waiting_for_message with the wait's activity id on the subscription;
+      # anyone else leaves the message pending for its next receive.
+      # Broadcast delivers the oldest message after the subscriber's cursor
+      # (so concurrent publishes are never skipped) and advances the cursor;
+      # competing/direct claims message_id (or the oldest visible message)
+      # and deletes it with its claim once the history record is written.
+      # @param worker_id [String] Worker ID (an epoch suffix is added)
+      # @return [Hash, nil] Delivery result or nil if nothing was delivered
+      def deliver_channel_message(instance_id:, channel:, worker_id:, message_id: nil)
+        lock_id = "#{worker_id}##{SecureRandom.hex(8)}"
+        return nil unless try_acquire_lock(instance_id, lock_id)
 
         begin
-          result = @db.transaction do
-            # Find waiting subscription for this channel
+          result = immediate_transaction do
             sub = @db[:channel_subscriptions]
                   .where(instance_id: instance_id, channel: channel)
-                  .where { Sequel.~(activity_id: nil) }
+                  .exclude(activity_id: nil)
                   .first
-
-            # No waiting subscription found
             next nil unless sub
 
-            activity_id = sub[:activity_id]
+            # Conditional flip: only a waiting instance is resumed by delivery
+            resumed = @db[:workflow_instances]
+                      .where(instance_id: instance_id, locked_by: lock_id, status: Status::WAITING_FOR_MESSAGE)
+                      .update(status: Status::RUNNING, updated_at: current_timestamp)
+            next nil if resumed.zero?
 
-            # Competing mode: claim before recording history so a concurrent
-            # live claimer cannot double-process. Claim failure -> skip.
-            if sub[:mode] == ChannelMode::COMPETING &&
-               !claim_message_in_transaction(message_id: message_id, instance_id: instance_id)
-              next nil
-            end
+            message = deliverable_message(sub, message_id)
+            raise Sequel::Rollback unless message
 
-            # Record message received in history (for deterministic replay)
-            append_history(
+            recorded = append_history(
+              lock_id: lock_id,
               instance_id: instance_id,
-              activity_id: activity_id,
+              activity_id: sub[:activity_id],
               event_type: EventType::CHANNEL_MESSAGE_RECEIVED,
               event_data: {
                 channel: channel,
-                message_id: message_id,
-                data: data,
-                metadata: metadata,
-                published_at: Time.now.iso8601
+                message_id: message[:message_id],
+                data: message[:data],
+                metadata: message[:metadata],
+                published_at: Time.now.utc.iso8601
               }
             )
+            # The wait already has an outcome: leave the message unconsumed
+            raise Sequel::Rollback unless recorded
 
-            # Competing mode consumes the message: delete it (with the
-            # claim) once history is durable so it cannot be delivered again.
-            if sub[:mode] == ChannelMode::COMPETING
-              @db[:channel_message_claims].where(message_id: message_id).delete
-              @db[:channel_messages].where(message_id: message_id).delete
-            end
+            consume_delivered_message(sub, message)
 
-            # Clear activity_id from subscription (no longer waiting)
-            @db[:channel_subscriptions]
-              .where(instance_id: instance_id, channel: channel)
-              .update(activity_id: nil, timeout_at: nil)
-
-            # Update workflow instance status to running
-            update_instance_status(instance_id, Status::RUNNING)
-
-            { instance_id: instance_id, activity_id: activity_id }
+            { instance_id: instance_id, activity_id: sub[:activity_id] }
           end
 
           # Send NOTIFY for workflow resumable (outside transaction for PostgreSQL)
@@ -124,19 +84,30 @@ module Shikibu
 
           result
         rescue StandardError => e
-          warn "[Shikibu::Storage] Failed to deliver #{message_id} to #{instance_id}: #{e.class}: #{e.message}"
+          warn "[Shikibu::Storage] Failed to deliver on #{channel} to #{instance_id}: #{e.class}: #{e.message}"
           nil
         ensure
-          # Always release the lock
-          release_lock(instance_id, worker_id)
+          release_lock(instance_id, lock_id)
         end
+      end
+
+      # A receive consumed a message on channel: clear the subscription's
+      # registered wait (it is satisfied) and, for broadcast, advance the
+      # cursor past the message's row id.
+      def mark_channel_message_consumed(instance_id:, channel:, cursor_message_id: nil)
+        updates = { activity_id: nil, timeout_at: nil }
+        if cursor_message_id
+          updates[:cursor_message_id] = cursor_message_id
+          record_broadcast_delivery_cursor(instance_id: instance_id, channel: channel, cursor_id: cursor_message_id)
+        end
+        @db[:channel_subscriptions].where(instance_id: instance_id, channel: channel).update(updates)
       end
 
       # Cleanup old channel messages older than retention_days
       # @param retention_days [Integer] Number of days to retain messages
       # @return [Integer] Number of deleted messages
       def cleanup_old_channel_messages(retention_days:)
-        cutoff_time = Time.now - (retention_days * 24 * 60 * 60)
+        cutoff_time = current_timestamp - (retention_days * 24 * 60 * 60)
         @db[:channel_messages]
           .where { published_at < cutoff_time }
           .delete
@@ -237,24 +208,37 @@ module Shikibu
       #
       # @return [Boolean] true if the wait was registered, false if a pending
       #   message was found (workflow left running, lock released)
+      # @raise [LockLostError] unless worker_id still holds the lock
+      # @raise [InstanceTerminatedError] if the instance already terminated
       def register_channel_wait(instance_id:, worker_id:, channel:, mode:, activity_id:, timeout_at: nil)
-        @db.transaction do
-          # Verify lock ownership
-          inst = @db[:workflow_instances].where(instance_id: instance_id).first
-          raise "Instance not found: #{instance_id}" unless inst
-          raise "Worker #{worker_id} does not hold lock for #{instance_id}" unless inst[:locked_by] == worker_id
+        immediate_transaction do
+          # A broadcast subscription this registration creates takes its
+          # cursor before the re-check. Taken after it, under READ COMMITTED
+          # the cursor could pass a message committed in between that the
+          # re-check missed, and the requeue backstop would never see it.
+          if mode == ChannelMode::BROADCAST && get_subscription(instance_id: instance_id, channel: channel).nil?
+            subscribe_to_channel(instance_id: instance_id, channel: channel, mode: mode)
+          end
 
           # Re-check pending inside the tx
           if pending_channel_message?(instance_id: instance_id, channel: channel, mode: mode)
-            # Release the lock only; keep status='running' so the resumable
-            # sweep replays into the pending message.
-            @db[:workflow_instances]
-              .where(instance_id: instance_id)
-              .update(locked_by: nil, locked_at: nil, lock_expires_at: nil, updated_at: Time.now.utc)
+            # Release the lock only (fenced); keep status='running' so the
+            # resumable sweep replays into the pending message.
+            raise LockLostError, instance_id if release_lock(instance_id, worker_id).zero?
+
             next false
           end
 
-          # Register the wait (subscription upsert) and mark the instance
+          # Suspend and release first, fenced on the lock (terminal statuses
+          # are absorbing); only then register the wait on the subscription.
+          suspended = @db[:workflow_instances]
+                      .where(instance_id: instance_id, locked_by: worker_id)
+                      .exclude(status: Status::TERMINAL)
+                      .update(status: Status::WAITING_FOR_MESSAGE, current_activity_id: activity_id,
+                              locked_by: nil, locked_at: nil, lock_expires_at: nil, lock_timeout_seconds: nil,
+                              updated_at: current_timestamp)
+          raise_status_write_refused(instance_id, worker_id) if suspended.zero?
+
           subscribe_to_channel(
             instance_id: instance_id,
             channel: channel,
@@ -262,14 +246,6 @@ module Shikibu
             activity_id: activity_id,
             timeout_at: timeout_at
           )
-          update_instance_status(
-            instance_id,
-            Status::WAITING_FOR_MESSAGE,
-            current_activity_id: activity_id
-          )
-          @db[:workflow_instances]
-            .where(instance_id: instance_id)
-            .update(locked_by: nil, locked_at: nil, lock_expires_at: nil)
           true
         end
       end
@@ -298,10 +274,7 @@ module Shikibu
             mode: sub[:mode]
           )
 
-          @db[:workflow_instances]
-            .where(instance_id: sub[:instance_id])
-            .update(status: Status::RUNNING, updated_at: current_timestamp)
-          requeued += 1
+          requeued += 1 if requeue_waiting_instance(sub[:instance_id])
         end
         requeued
       end
@@ -323,7 +296,8 @@ module Shikibu
         case mode
         when ChannelMode::BROADCAST
           sub = get_subscription(instance_id: instance_id, channel: channel)
-          cursor = sub&.dig(:cursor_message_id) || 0
+          cursor = broadcast_delivery_cursor(instance_id: instance_id, channel: channel) ||
+                   sub&.dig(:cursor_message_id) || 0
           !@db[:channel_messages]
             .where(channel: channel)
             .where { id > cursor }
@@ -348,6 +322,16 @@ module Shikibu
       # In-transaction variant of claim_message used by
       # deliver_channel_message (same takeover rules).
       def claim_message_in_transaction(message_id:, instance_id:)
+        # Lock the message row first (SQLite transactions are serialized
+        # already). Every claimer does, so competing claims of one message
+        # queue up here: inside a transaction the loser waits for the winner
+        # to commit and then finds the message consumed, instead of racing
+        # it into a deadlock (MySQL) or a claims FK violation over the claim
+        # and the message rows. A consumed message is not claimed.
+        message = @db[:channel_messages].where(message_id: message_id)
+        message = message.for_update unless @db.database_type == :sqlite
+        return false unless message.get(:message_id)
+
         now = current_timestamp
         stale_before = now - CHANNEL_CLAIM_STALE_SECONDS
         terminal_owners = @db[:workflow_instances]
@@ -366,14 +350,71 @@ module Shikibu
                 .update(instance_id: instance_id, claimed_at: now)
         return true if taken.positive?
 
-        @db[:channel_message_claims].insert(
-          message_id: message_id,
-          instance_id: instance_id,
-          claimed_at: now
-        )
+        # Savepoint: losing the insert race must not abort an enclosing
+        # transaction on PostgreSQL.
+        @db.transaction(savepoint: true) do
+          @db[:channel_message_claims].insert(
+            message_id: message_id,
+            instance_id: instance_id,
+            claimed_at: now
+          )
+        end
         true
-      rescue Sequel::UniqueConstraintViolation
+      rescue Sequel::UniqueConstraintViolation, Sequel::ForeignKeyConstraintViolation
+        # Lost the claim race, or the message was consumed meanwhile
         false
+      end
+
+      private
+
+      # Flip one waiting, unlocked instance back to running and clear its
+      # wait in the same transaction: it replays into its receive, so the
+      # registered activity id and deadline are void (a later timeout must
+      # not fire for them). Conditional: a concurrent cancel/delivery since
+      # the scan wins. Per id, so MySQL never updates workflow_instances
+      # while reading it in a subquery (error 1093).
+      def requeue_waiting_instance(instance_id)
+        @db.transaction do
+          changed = @db[:workflow_instances]
+                    .where(instance_id: instance_id, status: Status::WAITING_FOR_MESSAGE, locked_by: nil)
+                    .update(status: Status::RUNNING, updated_at: current_timestamp)
+          next false if changed.zero?
+
+          @db[:channel_subscriptions].where(instance_id: instance_id).update(activity_id: nil, timeout_at: nil)
+          true
+        end
+      end
+
+      # The message deliver_channel_message should hand to sub, or nil
+      def deliverable_message(sub, message_id)
+        if sub[:mode] == ChannelMode::BROADCAST
+          cursor = broadcast_delivery_cursor(instance_id: sub[:instance_id], channel: sub[:channel]) ||
+                   sub[:cursor_message_id]
+          return get_next_broadcast_message(sub[:channel], sub[:instance_id], cursor)
+        end
+
+        message = if message_id
+                    deserialize_channel_message(@db[:channel_messages].where(message_id: message_id).first)
+                  else
+                    get_next_competing_message(sub[:channel], sub[:instance_id])
+                  end
+        return nil unless message
+        return nil unless claim_message_in_transaction(message_id: message[:message_id], instance_id: sub[:instance_id])
+
+        message
+      end
+
+      # Consume a delivered message and clear the subscription's wait
+      def consume_delivered_message(sub, message)
+        waits = @db[:channel_subscriptions].where(instance_id: sub[:instance_id], channel: sub[:channel])
+        if sub[:mode] == ChannelMode::BROADCAST
+          waits.update(cursor_message_id: message[:id], activity_id: nil, timeout_at: nil)
+          record_broadcast_delivery_cursor(instance_id: sub[:instance_id], channel: sub[:channel],
+                                           cursor_id: message[:id])
+        else
+          delete_channel_message(message[:message_id])
+          waits.update(activity_id: nil, timeout_at: nil)
+        end
       end
     end
   end

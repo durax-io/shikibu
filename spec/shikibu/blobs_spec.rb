@@ -43,6 +43,9 @@ RSpec.describe 'Blob stat + expired capability sweep' do
     h = ->(s) { Digest::SHA256.hexdigest(s) }
     storage.grant_capability(capability_id: 'c1', kind: 'k', target: 't1',
                              secret_hash: h.call('s1'), expires_at: Time.now.utc - 60)
+    # c1 goes only because c1b, a live sibling, supersedes it (an expired only-grant would stay)
+    storage.grant_capability(capability_id: 'c1b', kind: 'k', target: 't1',
+                             secret_hash: h.call('s1b'), expires_at: Time.now.utc + 60)
     storage.grant_capability(capability_id: 'c2', kind: 'k', target: 't2',
                              secret_hash: h.call('s2'), expires_at: Time.now.utc + 60)
     storage.grant_capability(capability_id: 'c3', kind: 'k', target: 't3',

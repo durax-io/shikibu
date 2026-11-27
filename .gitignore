@@ -14,3 +14,5 @@
 *.sqlite3
 /site/
 /.cache/
+*.db-wal
+*.db-shm

@@ -23,7 +23,8 @@ module Shikibu
   #
   class App
     attr_reader :storage, :worker_id, :service_name, :hooks, :message_retention_days,
-                :outbox_enabled, :broker_url, :outbox_poll_interval, :outbox_max_retries, :outbox_max_age_hours
+                :outbox_enabled, :broker_url, :outbox_poll_interval, :outbox_max_retries, :outbox_max_age_hours,
+                :capability_key
 
     # Create a new Shikibu application
     # @param database_url [String] Database connection URL
@@ -37,10 +38,13 @@ module Shikibu
     # @param outbox_poll_interval [Float] Outbox polling interval in seconds (default: 1.0)
     # @param outbox_max_retries [Integer] Max retries for outbox events (default: 3)
     # @param outbox_max_age_hours [Float, nil] Max age for outbox events in hours (default: nil)
+    # @param capability_key [String, nil] Key deriving capability secrets (HMAC-SHA256), so issued
+    #   tokens stay out of workflow history. Falls back to a non-empty ENV['DURAX_CAPABILITY_KEY'].
+    #   Keep it the same on every worker while instances that issued capabilities are alive.
     def initialize(database_url:, service_name: 'shikibu', auto_migrate: false, hooks: nil,
                    use_listen_notify: nil, message_retention_days: 7,
                    outbox_enabled: false, broker_url: nil, outbox_poll_interval: 1.0,
-                   outbox_max_retries: 3, outbox_max_age_hours: nil)
+                   outbox_max_retries: 3, outbox_max_age_hours: nil, capability_key: nil)
       @database_url = database_url
       @service_name = service_name
       @auto_migrate = auto_migrate
@@ -52,6 +56,7 @@ module Shikibu
       @outbox_poll_interval = outbox_poll_interval
       @outbox_max_retries = outbox_max_retries
       @outbox_max_age_hours = outbox_max_age_hours
+      @capability_key = [capability_key, ENV.fetch('DURAX_CAPABILITY_KEY', nil)].find { |key| !key.to_s.empty? }
       @worker_id = Locking.generate_worker_id(service_name)
       @registered_workflows = {}
       @running = false
@@ -71,7 +76,8 @@ module Shikibu
       @replay_engine = ReplayEngine.new(
         storage: @storage,
         worker_id: @worker_id,
-        hooks: @hooks
+        hooks: @hooks,
+        capability_key: @capability_key
       )
     end
 
@@ -155,8 +161,9 @@ module Shikibu
 
     # Resume a workflow
     # @param instance_id [String] Instance ID
-    def resume_workflow(instance_id)
-      @replay_engine.resume_workflow(instance_id)
+    # @param lock_id [String, nil] Lock identity already held via a batch claim
+    def resume_workflow(instance_id, lock_id: nil)
+      @replay_engine.resume_workflow(instance_id, lock_id: lock_id)
     rescue WaitForTimerSignal, WaitForChannelSignal
       # Workflow still suspended
       nil
@@ -205,12 +212,9 @@ module Shikibu
       instance = @storage.get_instance(instance_id)
       raise WorkflowNotFoundError, instance_id unless instance
 
-      # Only cancel if not already terminal
-      terminal_statuses = [Status::COMPLETED, Status::FAILED, Status::CANCELLED]
-      return false if terminal_statuses.include?(instance[:status])
-
-      @storage.update_instance_status(instance_id, Status::CANCELLED)
-      true
+      # Atomically cancels only a non-terminal instance and drops its timers
+      # and subscriptions so nothing can resume it afterwards.
+      @storage.cancel_instance(instance_id)
     end
 
     # List workflow instances
@@ -246,20 +250,16 @@ module Shikibu
         metadata: full_metadata
       )
 
-      # Deliver to subscribers
+      # Deliver to subscribers. Broadcast: the CHANNEL_MESSAGE NOTIFY sent by
+      # publish_message wakes the worker's delivery loop.
       if target_instance_id
         # Point-to-Point: deliver only to specific instance
         @storage.deliver_channel_message(
           instance_id: target_instance_id,
           channel: event_type,
           message_id: message_id,
-          data: data,
-          metadata: full_metadata,
           worker_id: @worker_id
         )
-      else
-        # Broadcast: wake all waiting subscribers (Worker will handle delivery)
-        @notify_listener&.notify(Notify::Channel::CHANNEL_MESSAGE, { channel: event_type })
       end
 
       # Call hook

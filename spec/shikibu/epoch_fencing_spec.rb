@@ -9,6 +9,11 @@ RSpec.describe 'Epoch fencing' do
   let(:iid) { "wf-#{SecureRandom.hex(6)}" }
   let(:other_iid) { "wf-#{SecureRandom.hex(6)}" }
 
+  after do
+    storage.close
+    TestDatabase.cleanup
+  end
+
   before do
     storage.save_workflow_definition(
       workflow_name: 'wf', source_hash: 'h1', source_code: 'def execute; end'

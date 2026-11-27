@@ -3,12 +3,13 @@
 module Shikibu
   # Orchestrates workflow execution with deterministic replay
   class ReplayEngine
-    attr_reader :storage, :worker_id, :hooks
+    attr_reader :storage, :worker_id, :hooks, :capability_key
 
-    def initialize(storage:, worker_id:, hooks: nil)
+    def initialize(storage:, worker_id:, hooks: nil, capability_key: nil)
       @storage = storage
       @worker_id = worker_id
       @hooks = hooks
+      @capability_key = capability_key
     end
 
     # Start a new workflow instance
@@ -45,13 +46,18 @@ module Shikibu
 
     # Resume a workflow from its current state
     # @param instance_id [String] Instance ID
+    # @param lock_id [String, nil] Lock identity the caller already holds
+    #   (batch claim); the run continues that lock epoch instead of
+    #   acquiring a new one (cf. romancy ResumeWorkflowWithLockID)
     # @return [Object, nil] Workflow result or nil if suspended
-    def resume_workflow(instance_id)
+    def resume_workflow(instance_id, lock_id: nil)
       instance = storage.get_instance(instance_id)
       raise WorkflowNotFoundError, instance_id unless instance
+      # Terminal statuses are absorbing: resuming a terminated instance is a no-op
+      return nil if Status::TERMINAL.include?(instance[:status])
 
       # Handle crash recovery for compensating workflows (Romancy/Edda compatible)
-      return resume_compensating_workflow(instance_id) if instance[:status] == Status::COMPENSATING
+      return resume_compensating_workflow(instance_id, lock_id: lock_id) if instance[:status] == Status::COMPENSATING
 
       workflow_class = Shikibu.get_workflow(instance[:workflow_name])
       raise WorkflowNotRegisteredError, instance[:workflow_name] unless workflow_class
@@ -65,7 +71,8 @@ module Shikibu
         workflow_class,
         instance[:input_data],
         replaying: true,
-        history_cache: history_cache
+        history_cache: history_cache,
+        lock_id: lock_id
       )
     end
 
@@ -73,10 +80,9 @@ module Shikibu
     # This executes remaining compensations from DB using the global registry
     # @param instance_id [String] Instance ID
     # @return [nil]
-    def resume_compensating_workflow(instance_id)
-      # Acquire lock
-      lock_id = new_lock_identity(worker_id)
-      raise LockNotAcquiredError, instance_id unless storage.try_acquire_lock(instance_id, lock_id, timeout: 300)
+    def resume_compensating_workflow(instance_id, lock_id: nil)
+      # Acquire lock (or continue the caller's claimed epoch)
+      lock_id = run_lock(instance_id, lock_id, 300)
 
       begin
         execute_compensations_from_db(instance_id, lock_id)
@@ -94,8 +100,11 @@ module Shikibu
     # Execute compensations from DB (for crash recovery)
     # Uses global registry to find compensation functions
     # @param instance_id [String] Instance ID
-    def execute_compensations_from_db(instance_id, _lock_id = nil)
+    def execute_compensations_from_db(instance_id, lock_id = nil)
       compensations = storage.get_compensations(instance_id)
+      instance = storage.get_instance(instance_id)
+      ctx = WorkflowContext.new(instance_id: instance_id, workflow_name: instance&.dig(:workflow_name),
+                                worker_id: worker_id, lock_id: lock_id, storage: storage, hooks: hooks)
 
       # Get already executed compensation IDs from history (idempotency)
       history = storage.get_history(instance_id)
@@ -109,26 +118,35 @@ module Shikibu
       compensations.each do |comp|
         next if executed_ids.include?(comp[:id])
 
-        execute_compensation_from_registry(instance_id, comp)
+        # The instance context identifies children spawned by the
+        # compensation (sandbox inheritance).
+        with_current_workflow_context(ctx) { execute_compensation_from_registry(ctx, comp) }
       end
     end
 
     # Execute a single compensation from registry
     # @param instance_id [String] Instance ID
     # @param comp [Hash] Compensation record from DB
-    def execute_compensation_from_registry(instance_id, comp)
+    def execute_compensation_from_registry(ctx, comp)
+      instance_id = ctx.instance_id
+      lock_id = ctx.lock_id
       compensation_fn = Shikibu.get_compensation(comp[:activity_name])
 
       if compensation_fn.nil?
         # Inline block or unregistered compensation - cannot recover, skip with warning
-        record_compensation_skipped(instance_id, comp)
+        record_compensation_skipped(instance_id, comp, lock_id)
         return
       end
 
-      # Execute the compensation
+      # Execute the compensation (as an activity body, like the in-run path)
       args = comp[:args] || {}
       symbolized_args = args.transform_keys(&:to_sym)
-      compensation_fn.call(nil, **symbolized_args)
+      ctx.current_activity_id = "compensation:#{comp[:id]}"
+      begin
+        compensation_fn.call(ctx, **symbolized_args)
+      ensure
+        ctx.current_activity_id = nil
+      end
 
       # Record success
       storage.append_history(
@@ -142,6 +160,8 @@ module Shikibu
           activity_name: comp[:activity_name]
         }
       )
+    rescue LockLostError
+      raise
     rescue StandardError => e
       # Record failure but continue
       storage.append_history(
@@ -160,7 +180,7 @@ module Shikibu
     end
 
     # Record that a compensation was skipped (inline or unregistered)
-    def record_compensation_skipped(instance_id, comp)
+    def record_compensation_skipped(instance_id, comp, lock_id)
       storage.append_history(
         lock_id: lock_id,
         instance_id: instance_id,
@@ -187,14 +207,16 @@ module Shikibu
       Thread.current[:shikibu_workflow_context] = previous_workflow_context
     end
 
-    def execute_workflow(instance_id, workflow_class, input, replaying:, history_cache: {})
-      lock_id = acquire_epoch_lock(instance_id, workflow_class.lock_timeout)
+    # Run (or replay) the workflow under the instance lock. A resumed
+    # instance is set running again first; one that terminated meanwhile
+    # (e.g. was cancelled) refuses that write and the run ends at once.
+    def execute_workflow(instance_id, workflow_class, input, replaying:, history_cache: {}, lock_id: nil)
+      lock_id = run_lock(instance_id, lock_id, workflow_class.lock_timeout)
       # Heartbeat interrupts the run if the lease is lost (see below).
-      heartbeat = start_lock_heartbeat(
-        instance_id, lock_id, workflow_class.lock_timeout, Thread.current
-      )
+      heartbeat = start_lock_heartbeat(instance_id, lock_id, workflow_class.lock_timeout, Thread.current)
 
       begin
+        storage.update_instance_status(instance_id, Status::RUNNING, lock_id: lock_id) if replaying
         ctx = build_context(instance_id, workflow_class, lock_id, history_cache, replaying)
 
         # Call hooks
@@ -205,35 +227,14 @@ module Shikibu
         workflow.instance_variable_set(:@pending_compensations, [])
         workflow.context = ctx
 
-        # Handle typed vs untyped input. The thread-local context identifies
-        # nested workflow starts as children of this workflow.
-        result = with_current_workflow_context(ctx) do
-          if workflow_class.typed_input?
-            # Typed workflow: deserialize and pass single object
-            typed_input = workflow_class.deserialize_input(input)
-            workflow.execute(typed_input)
-          else
-            # Legacy: symbolize and spread as keyword args
-            symbolized_input = symbolize_keys(input)
-            workflow.execute(**symbolized_input)
-          end
-        end
+        result = invoke_workflow(workflow, workflow_class, input, ctx)
 
-        # Serialize output
-        serialized_output = workflow_class.serialize_output(result)
+        # Even if workflow code rescued the abort error and returned, a
+        # poisoned run never completes: its recorded history ends here and a
+        # later resume re-executes the failed primitive.
+        raise ctx.run_abort_error if ctx.run_aborted?
 
-        # Mark completed
-        storage.update_instance_status(instance_id, Status::COMPLETED, output_data: serialized_output,
-                                                                       lock_id: lock_id)
-        storage.clear_compensations(instance_id)
-
-        # Cleanup direct subscriptions
-        cleanup_subscriptions(ctx)
-
-        # Call hooks
-        hooks&.on_workflow_complete&.call(instance_id, workflow_class.workflow_name, result)
-
-        result
+        complete_workflow(instance_id, workflow_class, ctx, result, lock_id)
       rescue WaitForTimerSignal => e
         handle_timer_suspend(instance_id, e, lock_id)
         nil
@@ -248,33 +249,82 @@ module Shikibu
         hooks&.on_workflow_cancelled&.call(instance_id, workflow_class.workflow_name)
         raise
       rescue LockLostError
-        handle_lock_lost(instance_id)
-        nil
+        raise # no failure handling: handled below without further writes
+      rescue RunAbortedError => e
+        # A fenced step often poisons the run with LockLostError before the
+        # workflow has a chance to return it. Keep the same diagnostic the
+        # direct lock-loss path emits.
+        lock_error = lock_loss_in_cause(e)
+        handle_lock_lost(instance_id, lock_error) if lock_error
+        nil # infrastructure abort: no completion, failure status, or compensations
       rescue StandardError => e
-        handle_failure(instance_id, workflow_class, workflow, e, lock_id)
-        raise
+        if ctx&.run_aborted?
+          nil # workflow code rescued/reshaped the abort; still no failure handling
+        else
+          handle_failure(instance_id, workflow_class, workflow, e, lock_id)
+          raise
+        end
       ensure
+        finish_run(heartbeat, instance_id, lock_id)
+      end
+    rescue LockLostError => e
+      # From a fenced write or the heartbeat, also while a handler above was
+      # running: the new owner continues (or the instance terminated).
+      handle_lock_lost(instance_id, e)
+      nil
+    end
+
+    # Invoke the workflow body with its input in the thread-local actor
+    # context. The context identifies nested starts as children.
+    def invoke_workflow(workflow, workflow_class, input, ctx)
+      with_current_workflow_context(ctx) do
+        if workflow_class.typed_input?
+          workflow.execute(workflow_class.deserialize_input(input))
+        else
+          workflow.execute(**symbolize_keys(input))
+        end
+      end
+    end
+
+    def complete_workflow(instance_id, workflow_class, ctx, result, lock_id)
+      serialized_output = workflow_class.serialize_output(result)
+      storage.update_instance_status(instance_id, Status::COMPLETED, output_data: serialized_output, lock_id: lock_id)
+      storage.clear_compensations(instance_id)
+      cleanup_subscriptions(ctx)
+      hooks&.on_workflow_complete&.call(instance_id, workflow_class.workflow_name, result)
+      result
+    end
+
+    # Stop the heartbeat before releasing the lock; a LockLostError it
+    # already queued is delivered after this block (see execute_workflow).
+    def finish_run(heartbeat, instance_id, lock_id)
+      Thread.handle_interrupt(LockLostError => :never) do
         heartbeat.kill
+        heartbeat.join
         storage.release_lock(instance_id, lock_id)
       end
     end
 
     def handle_timer_suspend(instance_id, signal, lock_id)
-      # Update status
+      # Register the timer (fenced), then suspend: a cancel that landed
+      # during this run refuses the status write, and the timer just
+      # registered is dropped again.
+      storage.register_timer(
+        instance_id: instance_id,
+        timer_id: signal.timer_id,
+        expires_at: signal.expires_at,
+        activity_id: signal.activity_id,
+        lock_id: lock_id
+      )
       storage.update_instance_status(
         instance_id,
         Status::WAITING_FOR_TIMER,
         current_activity_id: signal.activity_id,
         lock_id: lock_id
       )
-
-      # Register timer
-      storage.register_timer(
-        instance_id: instance_id,
-        timer_id: signal.timer_id,
-        expires_at: signal.expires_at,
-        activity_id: signal.activity_id
-      )
+    rescue InstanceTerminatedError
+      storage.remove_timer(instance_id: instance_id, timer_id: signal.timer_id)
+      raise
     end
 
     def handle_channel_suspend(instance_id, signal, lock_id)
@@ -292,26 +342,14 @@ module Shikibu
       )
     end
 
-    def handle_recur(instance_id, workflow_class, signal, lock_id)
-      # Archive history
-      storage.archive_history(instance_id)
+    def handle_recur(instance_id, _workflow_class, signal, lock_id)
+      # One fenced transaction: archive this iteration, discard its
+      # subscriptions/timers/compensations, replace the input, and mark the
+      # same instance recurred. A failure leaves it running with its history
+      # intact, so a later resume simply recurs again.
+      storage.prepare_recur(instance_id: instance_id, input_data: signal.new_input, lock_id: lock_id)
 
-      # Update instance with new input and reset status
-      storage.update_instance_status(instance_id, Status::RECURRED, lock_id: lock_id)
-
-      # Create new instance with continued_from link
-      new_instance_id = SecureRandom.uuid
-      storage.create_instance(
-        instance_id: new_instance_id,
-        workflow_name: workflow_class.workflow_name,
-        source_hash: workflow_class.source_hash,
-        owner_service: 'default',
-        input_data: signal.new_input,
-        status: Status::RUNNING,
-        continued_from: instance_id
-      )
-
-      # The new instance will be picked up by the worker
+      # The same instance will be picked up by the worker
     end
 
     def handle_failure(instance_id, workflow_class, workflow, error, lock_id)
@@ -330,8 +368,10 @@ module Shikibu
       # Update status to compensating
       storage.update_instance_status(instance_id, Status::COMPENSATING, lock_id: lock_id)
 
-      # Execute compensations via workflow instance (LIFO order)
-      workflow.run_compensations
+      # Execute compensations via workflow instance (LIFO order). The
+      # workflow context stays current so children spawned by a
+      # compensation inherit this instance as parent (sandboxing).
+      with_current_workflow_context(workflow.ctx) { workflow.run_compensations }
 
       # Clear compensation records from database
       storage.clear_compensations(instance_id)
@@ -350,9 +390,22 @@ module Shikibu
       "#{worker_id}##{SecureRandom.hex(8)}"
     end
 
+    def lock_loss_in_cause(error)
+      current = error
+      while current
+        return current if current.is_a?(LockLostError)
+
+        current = current.cause
+      end
+      nil
+    end
+
     # Lease lost mid-run: the new owner continues; do not attempt stale
-    # failure handling (fenced writes would fail anyway).
-    def handle_lock_lost(instance_id)
+    # failure handling (fenced writes would fail anyway). An instance that
+    # terminated during the run (e.g. was cancelled) has nothing left to do.
+    def handle_lock_lost(instance_id, error)
+      return if error.is_a?(InstanceTerminatedError)
+
       warn "[Shikibu::ReplayEngine] Lock lost for #{instance_id}; new owner continues"
     end
 
@@ -363,10 +416,18 @@ module Shikibu
       Thread.new do
         loop do
           sleep interval
-          unless storage.refresh_lock(instance_id, lock_id, timeout: timeout)
-            owner.raise(LockLostError, instance_id)
-            break
+          begin
+            held = storage.refresh_lock(instance_id, lock_id, timeout: timeout)
+          rescue StandardError => e
+            # Transient (busy database, dropped connection): retry on the
+            # next tick, well within the lease; only a lost lock stops.
+            warn "[Shikibu::ReplayEngine] Lock heartbeat for #{instance_id} failed: #{e.class}: #{e.message}"
+            next
           end
+          next if held
+
+          owner.raise(LockLostError, instance_id)
+          break
         end
       end
     end
@@ -380,8 +441,19 @@ module Shikibu
         storage: storage,
         hooks: hooks,
         history_cache: history_cache,
-        replaying: replaying
+        replaying: replaying,
+        capability_key: capability_key
       )
+    end
+
+    # Lock for a run: continue the caller's claimed epoch — its lease must
+    # still be held (another worker may have taken an expired claim), and is
+    # extended — or acquire a fresh one.
+    def run_lock(instance_id, lock_id, timeout)
+      return acquire_epoch_lock(instance_id, timeout) unless lock_id
+      raise LockNotAcquiredError, instance_id unless storage.refresh_lock(instance_id, lock_id, timeout: timeout)
+
+      lock_id
     end
 
     # Acquire the instance lock under a fresh epoch identity
@@ -418,7 +490,8 @@ module Shikibu
                                          event_type: event_type,
                                          result: data&.dig(:result),
                                          error_type: data&.dig(:error_type),
-                                         error_message: data&.dig(:error_message)
+                                         error_message: data&.dig(:error_message),
+                                         code: data&.dig(:code)
                                        }
                                      end
       end

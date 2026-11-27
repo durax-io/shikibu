@@ -30,8 +30,8 @@ module Shikibu
     # @param kwargs [Hash] Activity arguments
     # @return [Object] Activity result
     def call(ctx, **kwargs)
+      ctx.raise_if_run_aborted!
       activity_id = ctx.generate_activity_id(@name)
-      ctx.current_activity_id = activity_id
 
       # Check for cached result during replay
       if ctx.replaying? && ctx.cached_result?(activity_id)
@@ -44,92 +44,128 @@ module Shikibu
 
       # Execute with retry
       execute_with_retry(ctx, activity_id, kwargs)
-    ensure
-      ctx.current_activity_id = nil
     end
 
     private
 
+    # The attempt loop of Workflow#activity, for a standalone activity: only
+    # an error from the body is the activity's outcome. One while beginning,
+    # recording or committing the attempt is a storage error and ends the run
+    # (a later run executes the activity again); a write conflict inside
+    # another activity's transaction is left to that outer attempt.
     def execute_with_retry(ctx, activity_id, kwargs)
       attempt = 0
       started_at = Time.now
-      last_error = nil
 
       loop do
         attempt += 1
+        phase = :body # a hook error stays an activity failure
 
         begin
-          # Call hooks
           ctx.hooks&.on_activity_start&.call(ctx.instance_id, activity_id, @name, attempt)
 
-          result = @block.call(ctx, **kwargs)
-
-          # Record successful result
-          ctx.storage.append_history(
-            instance_id: ctx.instance_id,
-            activity_id: activity_id,
-            event_type: EventType::ACTIVITY_COMPLETED,
-            event_data: { result: result }
-          )
+          phase = :begin
+          result = run_and_record(ctx, activity_id, kwargs) { |reached| phase = reached }
 
           # Cache for replay
           ctx.cache_result(activity_id, {
                              event_type: EventType::ACTIVITY_COMPLETED,
                              result: result
                            })
-
-          # Call hooks
           ctx.hooks&.on_activity_complete&.call(ctx.instance_id, activity_id, @name, result, false)
 
           return result
+        rescue LockLostError => e
+          # Lease lost: abort without retrying or further writes
+          ctx.poison_run!(e)
+          raise
+        rescue WorkflowCancelledError
+          # Cancellation ends the run; it is never an activity failure.
+          raise
         rescue StandardError => e
-          last_error = e
+          raise if ctx.storage.nested_write_conflict?(e)
 
-          # Check if retryable
+          ctx.abort_run!(e) unless phase == :body
+
           unless @retry_policy.retryable?(e) && @retry_policy.should_retry?(attempt, started_at)
-            # Record failure
-            ctx.storage.append_history(
-              instance_id: ctx.instance_id,
-              activity_id: activity_id,
-              event_type: EventType::ACTIVITY_FAILED,
-              event_data: {
-                error_type: e.class.name,
-                error_message: e.message,
-                attempts: attempt
-              }
-            )
-
-            # Cache for replay
-            ctx.cache_result(activity_id, {
-                               event_type: EventType::ACTIVITY_FAILED,
-                               error_type: e.class.name,
-                               error_message: e.message
-                             })
-
-            # Call hooks
-            ctx.hooks&.on_activity_failed&.call(ctx.instance_id, activity_id, @name, e, attempt)
-
+            record_failure(ctx, activity_id, e, attempt)
             raise
           end
 
-          # Call retry hook
           delay = @retry_policy.delay_for(attempt)
           ctx.hooks&.on_activity_retry&.call(ctx.instance_id, activity_id, @name, e, attempt, delay)
-
-          # Wait before retry
           Kernel.sleep(delay)
         end
       end
     end
 
+    # Record the failure the activity gave up with. Failing to record it is
+    # a storage error, not an outcome: the run ends (lock loss included).
+    def record_failure(ctx, activity_id, error, attempt)
+      begin
+        ctx.storage.append_history(
+          lock_id: ctx.lock_id,
+          instance_id: ctx.instance_id,
+          activity_id: activity_id,
+          event_type: EventType::ACTIVITY_FAILED,
+          event_data: { error_type: error.class.name, error_message: error.message, attempts: attempt }
+        )
+      rescue LockLostError => e
+        ctx.poison_run!(e)
+        raise
+      rescue StandardError => e
+        ctx.abort_run!(e)
+      end
+      ctx.cache_result(activity_id, {
+                         event_type: EventType::ACTIVITY_FAILED,
+                         error_type: error.class.name,
+                         error_message: error.message
+                       })
+      ctx.hooks&.on_activity_failed&.call(ctx.instance_id, activity_id, @name, error, attempt)
+    end
+
+    # Execute and record the result atomically, fenced by the lock epoch
+    # (as Workflow#activity does); yields each phase it reaches.
+    def run_and_record(ctx, activity_id, kwargs)
+      ctx.storage.attempt_transaction do
+        yield :body
+        res = run_body(ctx, activity_id, kwargs)
+        yield :record
+        ctx.storage.append_history(
+          lock_id: ctx.lock_id,
+          instance_id: ctx.instance_id,
+          activity_id: activity_id,
+          event_type: EventType::ACTIVITY_COMPLETED,
+          event_data: { result: res }
+        )
+        res
+      end
+    end
+
+    # Run the activity body with current_activity_id marking it
+    def run_body(ctx, activity_id, kwargs)
+      previous = ctx.current_activity_id
+      ctx.current_activity_id = activity_id
+      @block.call(ctx, **kwargs)
+    ensure
+      ctx.current_activity_id = previous
+    end
+
+    # Rebuild a recorded failure as its error class (as Workflow does); a name
+    # that is not a StandardError class, or one that cannot take just a
+    # message, replays as a StandardError with the recorded message.
     def reconstruct_error(cached)
       error_class = begin
-        Object.const_get(cached[:error_type])
-      rescue StandardError
-        StandardError
+        Object.const_get(cached[:error_type].to_s)
+      rescue NameError
+        nil
       end
-
-      error_class.new(cached[:error_message])
+      error_class = StandardError unless error_class.is_a?(Class) && error_class <= StandardError
+      begin
+        error_class.new(cached[:error_message])
+      rescue ArgumentError
+        StandardError.new(cached[:error_message])
+      end
     end
   end
 end

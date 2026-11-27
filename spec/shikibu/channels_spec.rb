@@ -169,6 +169,8 @@ RSpec.describe Shikibu::Channels do
         storage: storage
       )
       described_class.subscribe(subscriber_ctx, 'events', mode: :broadcast)
+      # A registered wait: waiting status plus the wait's activity id
+      storage.update_instance_status(subscriber_id, Shikibu::Status::WAITING_FOR_MESSAGE)
       storage.db[:channel_subscriptions]
              .where(instance_id: subscriber_id, channel: 'events')
              .update(activity_id: 'receive:events:1', timeout_at: Time.now + 60)

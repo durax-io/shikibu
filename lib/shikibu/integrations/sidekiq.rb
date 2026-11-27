@@ -60,26 +60,22 @@ module Shikibu
           end
         end
 
-        # Worker for processing expired timers
+        # Worker for processing expired timers: fires through the same
+        # fenced path as the in-process timer loop (Worker#fire_timer). A
+        # timer that is gone, not yet due, or whose instance is not waiting
+        # for it is left alone; the scheduler enqueues it again while it is
+        # due and still there.
         class TimerWorker
           include ::Sidekiq::Job
 
           sidekiq_options queue: 'shikibu', retry: 3
 
           def perform(instance_id, timer_id)
-            storage = Shikibu.app.storage
+            app = Shikibu.app
+            timer = app.storage.find_expired_timer(instance_id: instance_id, timer_id: timer_id)
+            return unless timer
 
-            storage.append_history(
-              instance_id: instance_id,
-              activity_id: timer_id,
-              event_type: EventType::TIMER_EXPIRED,
-              event_data: { timer_id: timer_id, expired_at: Time.now.iso8601 }
-            )
-
-            storage.remove_timer(instance_id: instance_id, timer_id: timer_id)
-            storage.update_instance_status(instance_id, Status::RUNNING)
-
-            ResumeWorker.perform_async(instance_id)
+            ResumeWorker.perform_async(instance_id) if Shikibu::Worker.new(app).fire_timer(timer)
           end
         end
 

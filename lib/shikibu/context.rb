@@ -1,10 +1,27 @@
 # frozen_string_literal: true
 
+# Workflow context (replay state, lock epoch) and the deterministic-step
+# helper the kernel calls use with any context.
 module Shikibu
   # Context object passed to workflow execution
   # Provides access to workflow state, history, and operations
   class WorkflowContext
-    attr_reader :instance_id, :workflow_name, :worker_id, :lock_id, :storage, :hooks, :last_activity_id
+    KERNEL_STEP_ERROR_CODES = {
+      TaskConflictError => 'task_conflict',
+      TaskNotFoundError => 'task_not_found',
+      ActorNameTakenError => 'actor_name_taken',
+      FSConflictError => 'fs_conflict',
+      SandboxedError => 'sandboxed',
+      ChannelPermissionError => 'channel_forbidden',
+      NotOwnerError => 'not_owner',
+      CursorNotFoundError => 'cursor_not_found',
+      InvalidArgumentError => 'invalid_argument'
+    }.freeze
+    KERNEL_STEP_ERRORS_BY_CODE = KERNEL_STEP_ERROR_CODES.invert.freeze
+    KERNEL_STEP_ERRORS_BY_NAME = KERNEL_STEP_ERROR_CODES.keys.to_h { |klass| [klass.name, klass] }.freeze
+
+    attr_reader :instance_id, :workflow_name, :worker_id, :lock_id, :storage, :hooks, :last_activity_id,
+                :run_abort_error, :capability_key
     attr_accessor :current_activity_id
 
     def initialize(
@@ -14,7 +31,8 @@ module Shikibu
       storage:, lock_id: nil,
       hooks: nil,
       history_cache: {},
-      replaying: false
+      replaying: false,
+      capability_key: nil
     )
       @instance_id = instance_id
       @workflow_name = workflow_name
@@ -30,6 +48,33 @@ module Shikibu
       @compensations = []
       @direct_subscriptions = Set.new
       @last_activity_id = nil
+      @run_abort_error = nil
+      @capability_key = capability_key
+    end
+
+    # True once an infrastructure error has aborted this run.
+    def run_aborted?
+      !@run_abort_error.nil?
+    end
+
+    # Raise the run's abort error again. Every primitive starts here so a
+    # poisoned run stops at once, even if workflow code rescued the first raise.
+    def raise_if_run_aborted!
+      raise @run_abort_error if @run_abort_error
+    end
+
+    # Mark the run aborted with cause as the original infrastructure error.
+    # The first abort wins: later failures are consequences of the same run ending.
+    def poison_run!(cause)
+      return @run_abort_error if @run_abort_error
+
+      @run_abort_error = build_run_abort_error(cause)
+    end
+
+    # Poison the context and raise its abort error.
+    def abort_run!(cause)
+      poison_run!(cause)
+      raise @run_abort_error
     end
 
     # Record the last completed activity ID (for on_failure to reference)
@@ -40,6 +85,24 @@ module Shikibu
     # Check if currently replaying from history
     def replaying?
       @replaying
+    end
+
+    # Run a storage-touching kernel call (publish, registry, capability and
+    # task operations, ...) as a deterministic step (SEMANTICS §2).
+    # From workflow code the outcome — result or raised error — is recorded
+    # once in history, fenced by the lock epoch, and a replay returns the
+    # recording without touching storage. Inside an executing activity body
+    # (or on a context holding no lock, i.e. standalone/test use) the call
+    # runs directly: the enclosing activity is the unit of caching.
+    # Results are JSON-normalized so fresh runs and replays see equal values.
+    def step(name, &)
+      raise_if_run_aborted!
+      return yield if current_activity_id || lock_id.nil?
+
+      step_id = generate_activity_id(name)
+      return replay_step(get_cached_result(step_id)) if cached_result?(step_id)
+
+      record_step(step_id, &)
     end
 
     # Generate a unique activity ID for deterministic replay
@@ -142,9 +205,11 @@ module Shikibu
       Channels.subscriptions(self)
     end
 
-    # Restart workflow with new input (tail recursion pattern)
+    # End this iteration and run the next one on this same instance with
+    # new input (tail recursion pattern).
     # @param new_input [Hash] New input for the workflow
     def recur(**new_input)
+      raise_if_run_aborted!
       raise RecurSignal, new_input
     end
 
@@ -152,13 +217,14 @@ module Shikibu
     # @param seconds [Numeric] Seconds to wait
     # @param timer_id [String, nil] Optional timer ID
     def sleep(seconds, timer_id: nil)
-      sleep_until(Time.now + seconds, timer_id: timer_id)
+      sleep_until(Time.now.utc + seconds, timer_id: timer_id)
     end
 
     # Wait until a specific time
     # @param until_time [Time] Time to wait until
     # @param timer_id [String, nil] Optional timer ID
     def sleep_until(until_time, timer_id: nil)
+      raise_if_run_aborted!
       timer_id ||= generate_activity_id('timer')
 
       # Check if already expired in history
@@ -167,7 +233,7 @@ module Shikibu
       # Register timer and suspend
       raise WaitForTimerSignal.new(
         timer_id: timer_id,
-        expires_at: until_time,
+        expires_at: until_time.respond_to?(:getutc) ? Shikibu.round_up_deadline(until_time) : until_time,
         activity_id: timer_id
       )
     end
@@ -176,26 +242,30 @@ module Shikibu
     # @param channel [String] Channel name
     # @param timeout [Numeric, nil] Timeout in seconds
     # @param mode [Symbol, String] Subscription mode
+    # @param capability_token [String, nil] channel_sub token for a sealed channel
     # @return [Channels::Message]
-    def receive(channel, timeout: nil, mode: :broadcast)
-      Channels.receive(self, channel, timeout: timeout, mode: mode)
+    def receive(channel, timeout: nil, mode: :broadcast, capability_token: nil)
+      raise_if_run_aborted!
+      Channels.receive(self, channel, timeout: timeout, mode: mode, capability_token: capability_token)
     end
 
     # Try to receive without blocking (returns nil if no message)
     # @param channel [String] Channel name
     # @param mode [Symbol, String] Subscription mode
+    # @param capability_token [String, nil] channel_sub token for a sealed channel
     # @return [Channels::Message, nil]
-    def try_receive(channel, mode: :broadcast)
-      Channels.try_receive(self, channel, mode: mode)
+    def try_receive(channel, mode: :broadcast, capability_token: nil)
+      Channels.try_receive(self, channel, mode: mode, capability_token: capability_token)
     end
 
     # Publish a message to a channel
     # @param channel [String] Channel name
     # @param data [Object] Message data
     # @param metadata [Hash, nil] Optional metadata
+    # @param capability_token [String, nil] channel_pub token for a sealed channel
     # @return [String] Message ID
-    def publish(channel, data, metadata: nil)
-      Channels.publish(self, channel, data, metadata: metadata)
+    def publish(channel, data, metadata: nil, capability_token: nil)
+      Channels.publish(self, channel, data, metadata: metadata, capability_token: capability_token)
     end
 
     # Send a message directly to another workflow instance
@@ -203,9 +273,106 @@ module Shikibu
     # @param channel [String] Channel name
     # @param data [Object] Message data
     # @param metadata [Hash, nil] Optional metadata
+    # @param capability_token [String, nil] channel_pub token for a sealed channel
     # @return [String] Message ID
-    def send_to(target_instance_id, channel, data, metadata: nil)
-      Channels.send_to(self, target_instance_id, channel, data, metadata: metadata)
+    def send_to(target_instance_id, channel, data, metadata: nil, capability_token: nil)
+      Channels.send_to(self, target_instance_id, channel, data, metadata: metadata,
+                                                                capability_token: capability_token)
     end
+
+    private
+
+    def record_step(step_id)
+      result = storage.transaction do
+        # Lock proof first: a run that lost its lease applies no effect, and
+        # the instance row is locked before the effect's rows (the order a
+        # cancel or a delivery takes them in), so neither deadlocks the step.
+        storage.assert_lock_held!(instance_id, lock_id)
+        value = normalize_step_result(yield)
+        storage.append_history(
+          lock_id: lock_id, instance_id: instance_id, activity_id: step_id,
+          event_type: EventType::ACTIVITY_COMPLETED, event_data: { result: value }
+        )
+        value
+      end
+      cache_result(step_id, { event_type: EventType::ACTIVITY_COMPLETED, result: result })
+      result
+    rescue LockLostError => e
+      poison_run!(e)
+      raise
+    rescue StandardError => e
+      # SQLite's Sequel adapter wraps every ArgumentError in DatabaseError
+      # (ArgumentError is also its driver-error class). Kernel validation
+      # errors must keep their own class and code despite that wrapping.
+      error = e.is_a?(Sequel::DatabaseError) && KERNEL_STEP_ERROR_CODES[e.cause.class] ? e.cause : e
+      error = InvalidArgumentError.new("invalid JSON payload: #{e.message}") if e.is_a?(JSON::GeneratorError)
+      code = KERNEL_STEP_ERROR_CODES[error.class]
+      abort_run!(error) unless code
+
+      record_kernel_step_error(step_id, error, code)
+      raise error
+    end
+
+    def normalize_step_result(value)
+      JSON.parse(JSON.generate(value), symbolize_names: true)
+    rescue JSON::GeneratorError, TypeError => e
+      raise InvalidArgumentError, "step result is not JSON-serializable: #{e.message}"
+    end
+
+    def record_kernel_step_error(step_id, error, code)
+      event_data = { error_type: error.class.name, error_message: error.message, code: code }
+      begin
+        storage.append_history(
+          lock_id: lock_id, instance_id: instance_id, activity_id: step_id,
+          event_type: EventType::ACTIVITY_FAILED, event_data: event_data
+        )
+      rescue LockLostError => e
+        poison_run!(e)
+        raise
+      rescue StandardError => e
+        abort_run!(e)
+      end
+      cache_result(step_id, { event_type: EventType::ACTIVITY_FAILED,
+                              error_type: error.class.name, error_message: error.message, code: code })
+    end
+
+    def replay_step(cached)
+      return cached[:result] if cached[:event_type] == EventType::ACTIVITY_COMPLETED
+
+      error_class = replayable_step_error_class(cached)
+      error = error_class ? error_class.new(cached[:error_message]) : StandardError.new(cached[:error_message])
+      raise error
+    end
+
+    def replayable_step_error_class(cached)
+      by_code = cached[:code] && KERNEL_STEP_ERRORS_BY_CODE[cached[:code].to_s]
+      by_code || KERNEL_STEP_ERRORS_BY_NAME[cached[:error_type].to_s]
+    end
+
+    def build_run_abort_error(cause)
+      raise RunAbortedError.new("workflow run aborted after #{cause.class}: #{cause.message}"), cause: cause
+    rescue RunAbortedError => e
+      e
+    end
+  end
+
+  # Run block as a deterministic step of ctx (see WorkflowContext#step);
+  # other context objects (activity helpers, tests) run it directly.
+  def self.deterministic_step(ctx, name, &)
+    return yield unless ctx.is_a?(WorkflowContext)
+
+    ctx.step(name, &)
+  end
+
+  # A deadline that never passes early (S13): MySQL stores TIMESTAMP(0)
+  # rounded to the nearest second, and the sweeps expire a deadline when
+  # `deadline <= now`, so a deadline with a fraction is rounded up to a whole
+  # second (UTC) before it is stored. One already past is left as it is: it
+  # fires at the next sweep.
+  def self.round_up_deadline(deadline, now = Time.now.utc)
+    deadline = deadline.getutc
+    return deadline if deadline <= now || deadline.subsec.zero?
+
+    Time.at(deadline.to_i + 1).utc
   end
 end

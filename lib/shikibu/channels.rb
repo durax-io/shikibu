@@ -89,15 +89,40 @@ module Shikibu
     # Sealed-channel semantics: while no grants of kind exist for the
     # channel it is open to everyone; once the first grant is issued the
     # operation requires a valid capability token.
+    #
+    # A seal on L also covers every physical name "L:..." (the direct
+    # channel of instance X for L is "L:X"), so naming the physical channel
+    # cannot bypass the seal send_to and receive enforce on L.
     def enforce_channel_capability(ctx, kind, channel, token)
-      return unless ctx.storage.capability_grants?(kind, channel)
+      enforce_capability(ctx.storage, kind, channel, token)
+    end
 
-      raise ChannelPermissionError, "channel '#{channel}' is sealed for #{kind}" if token.nil? || token.empty?
+    # enforce_channel_capability for callers holding only the storage
+    # (the CloudEvents ingress).
+    def enforce_capability(storage, kind, channel, token)
+      channel_seal_scopes(channel).each do |scope|
+        next unless storage.capability_grants?(kind, scope)
 
-      secret = token.start_with?('cap:') ? token.split(':').last : token
-      return if ctx.storage.check_capability(kind, channel, Digest::SHA256.hexdigest(secret))
+        raise ChannelPermissionError, "channel '#{scope}' is sealed for #{kind}" if token.nil? || token.empty?
 
-      raise ChannelPermissionError, "invalid capability for channel '#{channel}'"
+        secret = token.start_with?('cap:') ? token.split(':').last : token
+        next if storage.check_capability(kind, scope, Digest::SHA256.hexdigest(secret))
+
+        raise ChannelPermissionError, "invalid capability for channel '#{scope}'"
+      end
+    end
+
+    # A direct channel "L:X" belongs to instance X: another existing
+    # instance may not subscribe to, receive from or read it, sealed or not
+    # (sending to it stays allowed). Instance IDs may contain ':', so every
+    # split point is a candidate X.
+    def enforce_direct_privacy(ctx, channel)
+      owners = (1...channel.length).select { |i| channel[i] == ':' }.map { |i| channel[(i + 1)..] }
+      owners.each do |owner|
+        next if owner == ctx.instance_id || ctx.storage.get_instance(owner).nil?
+
+        raise ChannelPermissionError, "channel '#{channel}' is the direct channel of #{owner}"
+      end
     end
 
     # Subscribe to a channel
@@ -106,8 +131,10 @@ module Shikibu
     # @param mode [Symbol, String] Subscription mode (:broadcast, :competing, :direct)
     # @raise [ChannelModeConflictError] If channel is already configured with a different mode
     def subscribe(ctx, channel, mode: :broadcast)
+      ctx.raise_if_run_aborted! if ctx.respond_to?(:raise_if_run_aborted!)
       mode_str = mode.to_s
       validate_mode!(mode_str)
+      guard_direct_channel(ctx, channel) unless mode_str == ChannelMode::DIRECT
 
       # For direct mode, use instance-specific channel
       actual_channel = if mode_str == ChannelMode::DIRECT
@@ -152,6 +179,7 @@ module Shikibu
     # @return [Message] Received message
     # @raise [MessageTimeoutError] If timeout expires
     def receive(ctx, channel, timeout: nil, mode: :broadcast, capability_token: nil)
+      ctx.raise_if_run_aborted!
       mode_str = mode.to_s
       activity_id = ctx.generate_activity_id("receive:#{channel}")
 
@@ -166,31 +194,38 @@ module Shikibu
       if ctx.replaying? && ctx.cached_result?(activity_id)
         cached = ctx.get_cached_result(activity_id)
         return build_message_from_cached(cached) if cached[:event_type] == EventType::CHANNEL_MESSAGE_RECEIVED
+        raise ChannelPermissionError, cached[:error_message] if cached[:event_type] == EventType::ACTIVITY_FAILED
 
         # Timeout was recorded
         raise MessageTimeoutError.new(channel, timeout)
       end
 
       # Enforcement after the replay cache lookup: replays never re-check.
-      enforce_channel_capability(ctx, 'channel_sub', channel, capability_token)
+      # A refusal is itself the receive's recorded outcome.
+      begin
+        # A direct receive reads this instance's own channel by construction.
+        enforce_direct_privacy(ctx, channel) unless mode_str == ChannelMode::DIRECT
+        enforce_channel_capability(ctx, 'channel_sub', channel, capability_token)
+      rescue ChannelPermissionError => e
+        record_receive_refusal(ctx, activity_id, e)
+        raise
+      end
+      mode_str = subscribed_mode(ctx, actual_channel, mode_str)
 
-      # Try to get pending message immediately
-      message, claimed = try_receive_immediate(ctx, actual_channel, mode_str)
+      # Try to get pending message immediately (consumed atomically with
+      # its history record)
+      message = take_pending_message(ctx, actual_channel, mode_str) do |msg|
+        record_message_received(ctx, activity_id, actual_channel, msg)
+      end
       if message
         # Call hook
         ctx.hooks&.on_event_received&.call(ctx.instance_id, actual_channel, message.data)
-
-        record_message_received(ctx, activity_id, actual_channel, message)
-
-        # Competing/direct mode consumes the message: delete it (with the
-        # claim) once history is durable so it cannot be delivered again.
-        ctx.storage.delete_channel_message(message.id) if claimed
 
         return message
       end
 
       # No message available, suspend workflow
-      timeout_at = timeout ? Time.now + timeout : nil
+      timeout_at = timeout ? Shikibu.round_up_deadline(Time.now.utc + timeout) : nil
 
       raise WaitForChannelSignal.new(
         channel: actual_channel,
@@ -207,33 +242,33 @@ module Shikibu
     # @param metadata [Hash, nil] Optional metadata
     # @return [String] Message ID
     def publish(ctx, channel, data, metadata: nil, capability_token: nil)
-      full_metadata = (metadata || {}).merge(
-        source_instance_id: ctx.instance_id,
-        source_workflow: ctx.workflow_name,
-        published_at: Time.now.iso8601
-      )
+      # Deterministic step: a replay returns the recorded message ID
+      # instead of publishing again.
+      Shikibu.deterministic_step(ctx, "publish:#{channel}") do
+        full_metadata = (metadata || {}).merge(
+          source_instance_id: ctx.instance_id,
+          source_workflow: ctx.workflow_name,
+          published_at: Time.now.iso8601
+        )
 
-      enforce_channel_capability(ctx, 'channel_pub', channel, capability_token)
+        enforce_channel_capability(ctx, 'channel_pub', channel, capability_token)
 
-      result = ctx.storage.publish_message(
-        channel: channel,
-        data: data,
-        metadata: full_metadata
-      )
+        message_id = ctx.storage.publish_message(
+          channel: channel,
+          data: data,
+          metadata: full_metadata
+        )
 
-      wake_waiting_subscribers(
-        ctx.storage,
-        channel,
-        result,
-        data,
-        full_metadata,
-        worker_id: ctx.worker_id
-      )
+        # Waiting subscribers are woken only after the publish commits
+        ctx.storage.after_commit do
+          wake_waiting_subscribers(ctx.storage, channel, message_id, worker_id: ctx.worker_id)
+        end
 
-      # Call hook
-      ctx.hooks&.on_event_sent&.call(channel, ctx.workflow_name, data)
+        # Call hook
+        ctx.hooks&.on_event_sent&.call(channel, ctx.workflow_name, data)
 
-      result
+        message_id
+      end
     end
 
     # Send a message directly to a specific workflow instance
@@ -244,34 +279,31 @@ module Shikibu
     # @param metadata [Hash, nil] Optional metadata
     # @return [String] Message ID
     def send_to(ctx, target_instance_id, channel, data, metadata: nil, capability_token: nil)
-      direct_channel = "#{channel}:#{target_instance_id}"
+      Shikibu.deterministic_step(ctx, "send_to:#{channel}") do
+        direct_channel = "#{channel}:#{target_instance_id}"
 
-      full_metadata = (metadata || {}).merge(
-        source_instance_id: ctx.instance_id,
-        source_workflow: ctx.workflow_name,
-        target_instance_id: target_instance_id,
-        published_at: Time.now.iso8601
-      )
+        full_metadata = (metadata || {}).merge(
+          source_instance_id: ctx.instance_id,
+          source_workflow: ctx.workflow_name,
+          target_instance_id: target_instance_id,
+          published_at: Time.now.iso8601
+        )
 
-      enforce_channel_capability(ctx, 'channel_pub', channel, capability_token)
+        enforce_channel_capability(ctx, 'channel_pub', channel, capability_token)
 
-      message_id = ctx.storage.publish_message(
-        channel: direct_channel,
-        data: data,
-        metadata: full_metadata
-      )
+        message_id = ctx.storage.publish_message(
+          channel: direct_channel,
+          data: data,
+          metadata: full_metadata
+        )
 
-      wake_waiting_subscribers(
-        ctx.storage,
-        direct_channel,
-        message_id,
-        data,
-        full_metadata,
-        target_instance_id: target_instance_id,
-        worker_id: ctx.worker_id
-      )
+        ctx.storage.after_commit do
+          wake_waiting_subscribers(ctx.storage, direct_channel, message_id,
+                                   worker_id: ctx.worker_id, target_instance_id: target_instance_id)
+        end
 
-      message_id
+        message_id
+      end
     end
 
     # Receive without blocking (returns nil if no message)
@@ -279,7 +311,7 @@ module Shikibu
     # @param channel [String] Channel name
     # @param mode [Symbol, String] Subscription mode
     # @return [Message, nil] Message or nil
-    def try_receive(ctx, channel, mode: :broadcast)
+    def try_receive(ctx, channel, mode: :broadcast, capability_token: nil)
       mode_str = mode.to_s
       actual_channel = if mode_str == ChannelMode::DIRECT
                          "#{channel}:#{ctx.instance_id}"
@@ -287,7 +319,14 @@ module Shikibu
                          channel
                        end
 
-      try_receive_immediate(ctx, actual_channel, mode_str).first
+      # Deterministic step: the outcome (message or nil) is recorded and
+      # replayed; sealing is enforced like receive, before any read.
+      message = Shikibu.deterministic_step(ctx, "try_receive:#{channel}") do
+        enforce_direct_privacy(ctx, channel) unless mode_str == ChannelMode::DIRECT
+        enforce_channel_capability(ctx, 'channel_sub', channel, capability_token)
+        take_pending_message(ctx, actual_channel, subscribed_mode(ctx, actual_channel, mode_str))&.to_h
+      end
+      message && Message.new(**message.slice(:id, :channel, :data, :metadata, :published_at))
     end
 
     # List active subscriptions for an instance
@@ -310,14 +349,12 @@ module Shikibu
     class << self
       private
 
-      def wake_waiting_subscribers(storage, channel, message_id, data, metadata, worker_id:, target_instance_id: nil)
+      def wake_waiting_subscribers(storage, channel, message_id, worker_id:, target_instance_id: nil)
         if target_instance_id
           storage.deliver_channel_message(
             instance_id: target_instance_id,
             channel: channel,
             message_id: message_id,
-            data: data,
-            metadata: metadata,
             worker_id: worker_id
           )
           return
@@ -328,25 +365,80 @@ module Shikibu
             instance_id: sub[:instance_id],
             channel: channel,
             message_id: message_id,
-            data: data,
-            metadata: metadata,
             worker_id: worker_id
           )
           break if delivered && sub[:mode] == ChannelMode::COMPETING
+        end
+      rescue StandardError => e
+        # Best-effort wake-up after commit: the worker's delivery poll and
+        # the requeue sweep still pick the message up.
+        warn "[Shikibu::Channels] Wake-up on #{channel} failed: #{e.class}: #{e.message}"
+      end
+
+      # channel followed by each of its prefixes that ends before a ':' —
+      # the channels whose seal applies to it.
+      def channel_seal_scopes(channel)
+        [channel] + (channel.length - 1).downto(1).select { |i| channel[i] == ':' }.map { |i| channel[0...i] }
+      end
+
+      # subscribe is no step of its own; a channel that can be someone's
+      # direct channel gets a recorded privacy check, so a refusal replays.
+      def guard_direct_channel(ctx, channel)
+        return unless channel.include?(':')
+
+        Shikibu.deterministic_step(ctx, "subscribe:#{channel}") do
+          enforce_direct_privacy(ctx, channel)
+          nil
         end
       end
 
       def validate_mode!(mode)
         return if ChannelMode::ALL.include?(mode)
 
-        raise ArgumentError, "Invalid channel mode: #{mode}. Must be one of: #{ChannelMode::ALL.join(', ')}"
+        raise InvalidArgumentError, "Invalid channel mode: #{mode}. Must be one of: #{ChannelMode::ALL.join(', ')}"
+      end
+
+      # Take the next pending message for this instance and consume it in
+      # one transaction with the caller's history record (the block):
+      # competing/direct deletes the message and its claim, broadcast
+      # advances the cursor; a wait still registered on the subscription
+      # (requeued instance) is satisfied and cleared.
+      def take_pending_message(ctx, channel, mode)
+        ctx.storage.transaction do
+          # Lock proof first: a run that lost its lease consumes nothing
+          ctx.storage.assert_lock_held!(ctx.instance_id, ctx.lock_id) if ctx.lock_id
+          message, claimed, row_id = try_receive_immediate(ctx, channel, mode)
+          next nil unless message
+
+          yield message if block_given?
+          ctx.storage.delete_channel_message(message.id) if claimed
+          ctx.storage.mark_channel_message_consumed(instance_id: ctx.instance_id, channel: channel,
+                                                    cursor_message_id: claimed ? nil : row_id)
+          message
+        end
+      end
+
+      # An existing subscription decides the delivery mode (subscribe
+      # 'jobs', mode: :competing, then receive 'jobs'); the mode argument
+      # selects the direct channel and shapes an implicit subscription.
+      def subscribed_mode(ctx, channel, mode)
+        return mode if mode == ChannelMode::DIRECT
+
+        ctx.storage.get_subscription(instance_id: ctx.instance_id, channel: channel)&.dig(:mode) || mode
       end
 
       def try_receive_immediate(ctx, channel, mode)
         sub = ctx.storage.get_subscription(instance_id: ctx.instance_id, channel: channel)
+        if sub.nil? && mode == ChannelMode::BROADCAST
+          # Implicit subscription: like an explicit one, it only sees
+          # messages published from now on.
+          ctx.storage.subscribe_to_channel(instance_id: ctx.instance_id, channel: channel, mode: mode)
+          return [nil, false, nil]
+        end
 
-        # Get cursor for broadcast mode
-        cursor_id = sub&.dig(:cursor_message_id)
+        # Get cursor for broadcast mode (the durable cursor survives recur)
+        cursor_id = ctx.storage.broadcast_delivery_cursor(instance_id: ctx.instance_id, channel: channel) ||
+                    sub&.dig(:cursor_message_id)
 
         row = ctx.storage.get_next_message(
           channel: channel,
@@ -355,7 +447,7 @@ module Shikibu
           cursor_id: cursor_id
         )
 
-        return [nil, false] unless row
+        return [nil, false, nil] unless row
 
         # Competing and direct (private channel) both claim the message
         claimed = false
@@ -364,37 +456,21 @@ module Shikibu
             message_id: row[:message_id],
             instance_id: ctx.instance_id
           )
-          return [nil, false] unless claimed
+          return [nil, false, nil] unless claimed
         end
 
-        # Update cursor for broadcast mode
-        update_broadcast_cursor(ctx, channel, row[:id]) if mode == ChannelMode::BROADCAST
-
-        [build_message(row), claimed]
+        [build_message(row), claimed, row[:id]]
       end
 
-      def update_broadcast_cursor(ctx, channel, message_id)
-        ctx.storage.db[:channel_subscriptions]
-           .where(instance_id: ctx.instance_id, channel: channel)
-           .update(cursor_message_id: message_id)
-      end
-
+      # row is a message from storage.get_next_message, already decoded:
+      # decoding its data again breaks string payloads ("hello" fails to
+      # parse, "42" turns into 42) and binary ones.
       def build_message(row)
-        data = if row[:data_type] == DataType::BINARY
-                 row[:data_binary]
-               else
-                 raw_data = row[:data]
-                 raw_data.is_a?(String) ? JSON.parse(raw_data, symbolize_names: true) : raw_data
-               end
-
-        metadata = row[:metadata]
-        metadata = JSON.parse(metadata, symbolize_names: true) if metadata.is_a?(String)
-
         Message.new(
           id: row[:message_id],
           channel: row[:channel],
-          data: data,
-          metadata: metadata,
+          data: row[:data],
+          metadata: row[:metadata],
           published_at: row[:published_at]
         )
       end
@@ -409,6 +485,31 @@ module Shikibu
           metadata: msg_data[:metadata] || {},
           published_at: msg_data[:published_at]
         )
+      end
+
+      def record_receive_refusal(ctx, activity_id, error)
+        code = WorkflowContext::KERNEL_STEP_ERROR_CODES[error.class]
+        event_data = { error_type: error.class.name, error_message: error.message, code: code }
+        begin
+          ctx.storage.append_history(
+            lock_id: ctx.lock_id,
+            instance_id: ctx.instance_id,
+            activity_id: activity_id,
+            event_type: EventType::ACTIVITY_FAILED,
+            event_data: event_data
+          )
+        rescue LockLostError => e
+          ctx.poison_run!(e)
+          raise e
+        rescue StandardError => e
+          ctx.abort_run!(e)
+        end
+        ctx.cache_result(activity_id, {
+                           event_type: EventType::ACTIVITY_FAILED,
+                           error_type: error.class.name,
+                           error_message: error.message,
+                           code: code
+                         })
       end
 
       def record_message_received(ctx, activity_id, channel, message)

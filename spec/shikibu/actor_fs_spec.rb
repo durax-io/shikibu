@@ -26,13 +26,15 @@ RSpec.describe 'Actor FS' do
     expect(storage.fs_get('/shared/x')).to be_nil
   end
 
-  it 'rejects ops outside activities and during replay' do
+  it 'allows ops exactly while an activity body executes, also in a replayed run' do
     idle = ctx_class.new(storage, 'actor-a', false, nil)
     expect { Shikibu::FS.write(idle, '/actor/actor-a/f', 'd', 0) }
       .to raise_error(Shikibu::FSOutsideActivityError)
-    replay = ctx_class.new(storage, 'actor-a', true, 'act-1')
-    expect { Shikibu::FS.read(replay, '/shared/f') }
+    replayed_idle = ctx_class.new(storage, 'actor-a', true, nil)
+    expect { Shikibu::FS.read(replayed_idle, '/shared/f') }
       .to raise_error(Shikibu::FSOutsideActivityError)
+    replayed_in_activity = ctx_class.new(storage, 'actor-a', true, 'act-1')
+    expect(Shikibu::FS.read(replayed_in_activity, '/shared/f')).to eq [nil, 0]
   end
 
   it 'enforces ownership and shared-space capabilities' do
@@ -89,7 +91,23 @@ RSpec.describe 'FS.list' do
 
     # LIKE metachars in prefix are matched literally
     storage.fs_put('/shared/100%/real', 'x', 'actor-a', 0)
+    storage.fs_put('/shared/1_0/real', 'y', 'actor-a', 0)
     expect(Shikibu::FS.list(ctx, '/shared/100%/').map { |o| o[:path] })
       .to eq ['/shared/100%/real']
+    expect(Shikibu::FS.list(ctx, '/shared/1_0/').map { |o| o[:path] })
+      .to eq ['/shared/1_0/real']
+  end
+
+  it 'normalizes list prefixes to the owner boundary' do
+    storage.fs_put('/actor/actor-a/mine.txt', 'a', 'actor-a', 0)
+    storage.fs_put('/actor/actor-a-2/secret.txt', 's', 'actor-a-2', 0)
+    storage.fs_put('/shared/doc', 'd', 'actor-a', 0)
+    storage.fs_put('/sharedfoo/x', 'z', 'actor-a', 0)
+
+    expect(Shikibu::FS.list(ctx, '/actor/actor-a').map { |o| o[:path] }).to eq ['/actor/actor-a/mine.txt']
+    expect(Shikibu::FS.list(ctx, '/shared').map { |o| o[:path] }).to eq ['/shared/doc']
+    ['/', '', '/actor/', '/actor', '/actor/actor-a-2/', '/sharedfoo', '/etc'].each do |prefix|
+      expect { Shikibu::FS.list(ctx, prefix) }.to raise_error(Shikibu::FSForbiddenError), prefix.inspect
+    end
   end
 end

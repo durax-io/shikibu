@@ -305,6 +305,9 @@ RSpec.describe Shikibu::App do
       end
 
       Shikibu.register_workflow(persist_workflow)
+      # Build the app (and migrate) here: killing the thread below while it
+      # still migrates would leave MySQL's non-transactional DDL half applied.
+      app
 
       # Start workflow in a thread and kill it quickly
       thread = Thread.new do

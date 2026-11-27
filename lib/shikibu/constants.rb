@@ -24,6 +24,14 @@ module Shikibu
       CANCELLED,
       RECURRED
     ].freeze
+
+    # Final statuses: never left again (no flip back to running/waiting).
+    # RECURRED is deliberately absent: it is the live boundary between iterations.
+    TERMINAL = [COMPLETED, FAILED, CANCELLED].freeze
+
+    # Statuses cancel_instance may move to cancelled. COMPENSATING is absent:
+    # its compensations must run to the end.
+    CANCELLABLE = [RUNNING, WAITING_FOR_EVENT, WAITING_FOR_TIMER, WAITING_FOR_MESSAGE, RECURRED].freeze
   end
 
   # History event types (shared with Python/Go)

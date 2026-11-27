@@ -55,6 +55,49 @@ module Shikibu
       @is_leader
     end
 
+    # Fire one expired timer (the in-process timer loop and the Sidekiq
+    # TimerWorker both come here). Under the instance lock with fenced
+    # writes, and only while the instance still waits for a timer, so a stale
+    # timer never revives a finished or cancelled instance; a finished
+    # instance's timer is deleted. Returns true when the instance was set
+    # running, false when it was skipped (retry later while a run holds the
+    # lock or the instance is not waiting).
+    def fire_timer(timer)
+      instance_id = timer[:instance_id]
+      timer_id = timer[:timer_id]
+      activity_id = timer[:activity_id]
+      fired = false
+
+      with_instance_lock(instance_id) do |lock_id|
+        status = storage.get_instance(instance_id)&.dig(:status)
+        next unless status == Status::WAITING_FOR_TIMER || finished?(status)
+
+        storage.transaction do
+          unless finished?(status)
+            storage.append_history(
+              lock_id: lock_id,
+              instance_id: instance_id,
+              activity_id: activity_id || timer_id,
+              event_type: EventType::TIMER_EXPIRED,
+              event_data: { timer_id: timer_id, expired_at: Time.now.utc.iso8601 }
+            )
+            # Never from terminal: the fenced update refuses it
+            storage.update_instance_status(instance_id, Status::RUNNING, lock_id: lock_id)
+            fired = true
+          end
+
+          # An orphan if the instance finished
+          storage.remove_timer(instance_id: instance_id, timer_id: timer_id)
+        end
+      end
+      fired
+    rescue InstanceTerminatedError
+      false # cancelled meanwhile: the cancel removed the timer
+    rescue StandardError => e
+      log_error("fire_timer(#{instance_id})", e)
+      false
+    end
+
     private
 
     # Generate an epoch-bearing lock-holder identity (worker_id#<random>).
@@ -71,7 +114,9 @@ module Shikibu
       while @running
         begin
           lock_id = new_lock_identity(worker_id)
-          workflows = storage.claim_resumable_workflows(worker_id: lock_id, limit: 10)
+          workflows = storage.claim_resumable_workflows(
+            worker_id: lock_id, limit: 10, workflow_names: app.registered_workflows.keys
+          )
 
           if workflows.empty?
             consecutive_empty += 1
@@ -82,9 +127,11 @@ module Shikibu
           else
             consecutive_empty = 0
             workflows.each do |wf|
-              break unless @running
+              # Shutting down: hand claimed-but-unstarted instances back
+              next storage.release_lock(wf[:instance_id], lock_id) unless @running
 
-              resume_workflow_safe(wf[:instance_id])
+              # Continue the claim's lock epoch (no second acquisition)
+              resume_workflow_safe(wf[:instance_id], lock_id: lock_id)
             end
           end
         rescue StandardError => e
@@ -217,10 +264,9 @@ module Shikibu
 
             instance_id = wf[:instance_id]
 
-            # Force release lock
-            storage.db[:workflow_instances]
-                   .where(instance_id: instance_id)
-                   .update(locked_by: nil, locked_at: nil, lock_expires_at: nil)
+            # Force release only the stale holder the scan saw; a worker that
+            # re-acquired the lease meanwhile keeps it.
+            next unless storage.force_release_lock(instance_id, wf[:locked_by])
 
             # Resume the workflow (like Edda's auto_resume_stale_workflows_periodically)
             resume_workflow_safe(instance_id)
@@ -294,34 +340,20 @@ module Shikibu
       log_error('outbox_relay', e)
     end
 
-    def resume_workflow_safe(instance_id)
-      app.resume_workflow(instance_id)
+    def resume_workflow_safe(instance_id, lock_id: nil)
+      app.resume_workflow(instance_id, lock_id: lock_id)
     rescue LockNotAcquiredError
       # Another worker got it, that's fine
     rescue StandardError => e
       log_error("resume_workflow(#{instance_id})", e)
+    ensure
+      # A claimed lock is normally released by the run itself; release it
+      # here if the run never started (e.g. workflow not registered).
+      storage.release_lock(instance_id, lock_id) if lock_id
     end
 
     def handle_timer_expired(timer)
-      instance_id = timer[:instance_id]
-      timer_id = timer[:timer_id]
-      activity_id = timer[:activity_id]
-
-      # Record timer expiration in history
-      storage.append_history(
-        instance_id: instance_id,
-        activity_id: activity_id || timer_id,
-        event_type: EventType::TIMER_EXPIRED,
-        event_data: { timer_id: timer_id, expired_at: Time.now.iso8601 }
-      )
-
-      # Remove timer subscription
-      storage.remove_timer(instance_id: instance_id, timer_id: timer_id)
-
-      # Update status to running for resumption
-      storage.update_instance_status(instance_id, Status::RUNNING)
-    rescue StandardError => e
-      log_error("handle_timer_expired(#{instance_id})", e)
+      fire_timer(timer)
     end
 
     def handle_subscription_timeout(sub)
@@ -329,19 +361,37 @@ module Shikibu
       channel = sub[:channel]
       activity_id = sub[:activity_id]
 
-      # Record timeout in history
-      storage.append_history(
-        instance_id: instance_id,
-        activity_id: activity_id,
-        event_type: EventType::MESSAGE_TIMEOUT,
-        event_data: { channel: channel, timed_out_at: Time.now.iso8601 }
-      )
+      with_instance_lock(instance_id) do |lock_id|
+        # Fire only for the wait the scan saw: not satisfied, re-registered
+        # or given a new deadline since.
+        current = storage.get_subscription(instance_id: instance_id, channel: channel)
+        next unless current && current[:activity_id] == activity_id && current[:timeout_at] == sub[:timeout_at]
 
-      # Remove subscription
-      storage.unsubscribe_from_channel(instance_id: instance_id, channel: channel)
+        waiting = storage.get_instance(instance_id)&.dig(:status) == Status::WAITING_FOR_MESSAGE
+        storage.transaction do
+          if waiting
+            # Record timeout in history
+            storage.append_history(
+              lock_id: lock_id,
+              instance_id: instance_id,
+              activity_id: activity_id,
+              event_type: EventType::MESSAGE_TIMEOUT,
+              event_data: { channel: channel, timed_out_at: Time.now.utc.iso8601 }
+            )
 
-      # Update status to running for resumption
-      storage.update_instance_status(instance_id, Status::RUNNING)
+            # Update status to running for resumption (never from terminal)
+            storage.update_instance_status(instance_id, Status::RUNNING, lock_id: lock_id)
+          end
+
+          # Clear the wait (fired, or stale when not waiting); the
+          # subscription (and its broadcast cursor) stays
+          storage.db[:channel_subscriptions]
+                 .where(instance_id: instance_id, channel: channel)
+                 .update(activity_id: nil, timeout_at: nil)
+        end
+      end
+    rescue InstanceTerminatedError
+      nil # cancelled meanwhile: the cancel cleared the wait
     rescue StandardError => e
       log_error("handle_subscription_timeout(#{instance_id})", e)
     end
@@ -368,46 +418,36 @@ module Shikibu
 
         next unless message
 
-        deliver_message(sub, message)
-        delivered_count += 1
+        # Delivery holds the instance lock, fences its writes and consumes
+        # the message (cursor advance / competing delete).
+        delivered = storage.deliver_channel_message(
+          instance_id: sub[:instance_id],
+          channel: sub[:channel],
+          message_id: message[:message_id],
+          worker_id: worker_id
+        )
+        delivered_count += 1 if delivered
       end
 
       delivered_count
     end
 
-    def deliver_message(sub, message)
-      instance_id = sub[:instance_id]
-      activity_id = sub[:activity_id]
-      mode = sub[:mode]
+    # Terminal or deleted instance: its timers/waits are orphans
+    def finished?(status)
+      status.nil? || Status::TERMINAL.include?(status)
+    end
 
-      # For competing mode, try to claim
-      if (mode == ChannelMode::COMPETING) && !storage.claim_message(message_id: message[:message_id],
-                                                                    instance_id: instance_id)
-        return
+    # Run block holding a fresh epoch lock on the instance; returns nil
+    # without running it when the instance is locked elsewhere.
+    def with_instance_lock(instance_id)
+      lock_id = new_lock_identity(worker_id)
+      return nil unless storage.try_acquire_lock(instance_id, lock_id)
+
+      begin
+        yield lock_id
+      ensure
+        storage.release_lock(instance_id, lock_id)
       end
-
-      # Record message received in history
-      storage.append_history(
-        instance_id: instance_id,
-        activity_id: activity_id,
-        event_type: EventType::CHANNEL_MESSAGE_RECEIVED,
-        event_data: {
-          channel: sub[:channel],
-          message_id: message[:message_id],
-          data: message[:data],
-          metadata: message[:metadata]
-        }
-      )
-
-      # Clear activity_id from subscription (no longer waiting)
-      storage.db[:channel_subscriptions]
-             .where(instance_id: instance_id, channel: sub[:channel])
-             .update(activity_id: nil, timeout_at: nil)
-
-      # Update status to running for resumption
-      storage.update_instance_status(instance_id, Status::RUNNING)
-    rescue StandardError => e
-      log_error("deliver_message(#{instance_id})", e)
     end
 
     def calculate_backoff(consecutive_empty)

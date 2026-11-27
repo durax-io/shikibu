@@ -73,10 +73,25 @@ module Shikibu
   # Raised when a sandboxed workflow attempts a forbidden operation
   class SandboxedError < Error; end
 
+  # Raised when an infrastructure error aborts the current run. This is
+  # deliberately outside StandardError so ordinary workflow rescue clauses
+  # cannot swallow it.
+  class RunAbortedError < Exception # rubocop:disable Lint/InheritException -- rescue StandardError must not catch it
+  end
+
   # Raised when a fenced write detects the lock epoch is no longer held
   class LockLostError < Error
+    def initialize(instance_id, message = nil)
+      super(message || "Lock lost for instance #{instance_id}")
+    end
+  end
+
+  # Raised when a fenced status write finds the instance already terminated
+  # (e.g. cancelled while this run held the lock). Terminal statuses are
+  # absorbing; like a lost lock, the run stops without further writes.
+  class InstanceTerminatedError < LockLostError
     def initialize(instance_id)
-      super("Lock lost for instance #{instance_id}")
+      super(instance_id, "Instance #{instance_id} already terminated")
     end
   end
 
@@ -161,6 +176,18 @@ module Shikibu
   # Task state transition lost the race (already claimed/completed).
   class TaskConflictError < Error; end
 
+  # Actor name already bound to another instance.
+  class ActorNameTakenError < Error; end
+
   # Task ID does not exist.
   class TaskNotFoundError < Error; end
+
+  # The caller does not own the object it tried to change.
+  class NotOwnerError < Error; end
+
+  # A channel-read cursor no longer names an existing message.
+  class CursorNotFoundError < Error; end
+
+  # Kernel argument validation failed before storage was touched.
+  class InvalidArgumentError < ArgumentError; end
 end

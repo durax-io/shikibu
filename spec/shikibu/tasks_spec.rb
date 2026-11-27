@@ -5,6 +5,11 @@ RSpec.describe 'Task primitive + cursor reads' do
   let(:w1) { "wf-#{SecureRandom.hex(6)}" }
   let(:w2) { "wf-#{SecureRandom.hex(6)}" }
 
+  after do
+    storage.close
+    TestDatabase.cleanup
+  end
+
   before do
     storage.save_workflow_definition(
       workflow_name: 'wf', source_hash: 'h1', source_code: 'def execute; end'
@@ -48,6 +53,22 @@ RSpec.describe 'Task primitive + cursor reads' do
     expect(storage.list_tasks(chy, 'open').size).to eq(1)
   end
 
+  it 'complete and fail are idempotent for the same claimant and state' do
+    ch = "tasks:idem:#{SecureRandom.hex(4)}"
+    storage.post_task(task_id: "t-idem-#{ch}", channel: ch, data: '{}')
+    storage.claim_task(ch, w1)
+    storage.complete_task(task_id: "t-idem-#{ch}", claimant: w1, result: '{"ok":true}')
+
+    expect { storage.complete_task(task_id: "t-idem-#{ch}", claimant: w1, result: '{"ok":true}') }
+      .not_to raise_error
+    expect { storage.complete_task(task_id: "t-idem-#{ch}", claimant: w1, failed: true) }
+      .to raise_error(Shikibu::TaskConflictError)
+    expect { storage.complete_task(task_id: "t-idem-#{ch}", claimant: w2) }
+      .to raise_error(Shikibu::TaskConflictError)
+    notices = storage.db[:channel_messages].where(channel: "#{ch}:tasks").all
+    expect(notices.count { |r| JSON.parse(r[:data])['type'] == 'task_state' }).to eq(1)
+  end
+
   it 'reads channel messages since a cursor' do
     ch = "cur:#{SecureRandom.hex(4)}"
     ids = (1..3).map do |n|
@@ -63,14 +84,19 @@ RSpec.describe 'Task primitive + cursor reads' do
     expect(rest[0][:message_id]).to eq(ids[1])
 
     expect(storage.channel_messages_since(ch, ids[2])).to be_empty
-    # unknown cursor reads all (cursor falls back to unfiltered)
-    expect(storage.channel_messages_since(ch, 'no-such-id').size).to eq(3)
+    # an unknown cursor is an error, not the whole channel
+    expect { storage.channel_messages_since(ch, 'no-such-id') }.to raise_error(Shikibu::CursorNotFoundError)
   end
 end
 
 RSpec.describe 'Task event stream' do
   let(:storage) { Shikibu::Storage::SequelStorage.new(TestDatabase.url, auto_migrate: true) }
   let(:w1) { "wf-#{SecureRandom.hex(6)}" }
+
+  after do
+    storage.close
+    TestDatabase.cleanup
+  end
 
   before do
     storage.save_workflow_definition(
@@ -112,6 +138,11 @@ end
 RSpec.describe 'Orphan task reclaim' do
   let(:storage) { Shikibu::Storage::SequelStorage.new(TestDatabase.url, auto_migrate: true) }
   let(:w1) { "wf-r1-#{SecureRandom.hex(6)}" }
+
+  after do
+    storage.close
+    TestDatabase.cleanup
+  end
 
   before do
     storage.save_workflow_definition(

@@ -12,14 +12,15 @@ module Shikibu
   # require an fs_write capability token for the path or "/shared/".
   #
   # FS operations are non-deterministic I/O and MUST run inside an
-  # activity; calls outside an activity (or during replay) raise
-  # FSOutsideActivityError.
+  # activity: they are allowed exactly while an activity body executes
+  # (also in a resumed run — replayed activities never run their bodies);
+  # anywhere else they raise FSOutsideActivityError.
   module FS
     module_function
 
     def check_activity!(ctx)
       raise FSOutsideActivityError, 'fs operations must run inside an activity' \
-        if ctx.replaying? || ctx.current_activity_id.nil?
+        if ctx.current_activity_id.nil?
     end
 
     def authorize!(ctx, path, capability_token)
@@ -65,14 +66,18 @@ module Shikibu
 
     # List FS objects (path/owner/version — no data) under prefix, ordered
     # by path. Permissions follow read: an actor may only list its own
-    # /actor/{id}/ space; /shared/ is open.
+    # /actor/{id}/ space; /shared/ is open. The prefix is normalized to the
+    # owner boundary ("/actor/{id}" -> "/actor/{id}/", "/shared" ->
+    # "/shared/") so it cannot match a sibling such as "/actor/{id}-2/".
     def list(ctx, prefix)
       check_activity!(ctx)
+      own = "/actor/#{ctx.instance_id}/"
+      prefix = own if prefix == own.chomp('/')
+      prefix = '/shared/' if prefix == '/shared'
       if prefix.start_with?('/actor/')
-        owner = prefix.delete_prefix('/actor/').split('/', 2).first
         raise FSForbiddenError, "cannot list another actor's private space" \
-          unless owner == ctx.instance_id
-      elsif !prefix.start_with?('/shared')
+          unless prefix.start_with?(own)
+      elsif !prefix.start_with?('/shared/')
         raise FSForbiddenError, 'prefix must be under /actor/{id}/ or /shared/'
       end
       ctx.storage.fs_list(prefix)

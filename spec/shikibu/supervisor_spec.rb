@@ -51,15 +51,10 @@ RSpec.describe 'Supervisor' do
     Shikibu.clear_registry!
   end
 
-  def latest_supervisor_instance(app, wf_name)
-    insts = app.list_workflows(workflow_name: wf_name, limit: 200)
-    insts.max_by { |i| i[:started_at].to_s }
-  end
-
-  def wait_supervisor_status(app, wf_name, want, timeout: 160)
+  def wait_instance_status(app, instance_id, want, timeout: 160)
     deadline = Time.now + timeout
     while Time.now < deadline
-      inst = latest_supervisor_instance(app, wf_name)
+      inst = app.storage.get_instance(instance_id)
       return inst if inst && inst[:status].to_s == want
 
       sleep 0.3
@@ -86,9 +81,9 @@ RSpec.describe 'Supervisor' do
       ]
     )
     app.register(sup)
-    sup.start(app)
+    sup_id = sup.start(app)
 
-    inst = wait_supervisor_status(app, 'sup-t1', 'completed')
+    inst = wait_instance_status(app, sup_id, 'completed')
     expect(inst).not_to be_nil, 'supervisor did not complete'
     g2 = find_child(app, 'a', 2)
     expect(g2).not_to be_nil
@@ -110,9 +105,9 @@ RSpec.describe 'Supervisor' do
       ]
     )
     app.register(sup)
-    sup.start(app)
+    sup_id = sup.start(app)
 
-    inst = wait_supervisor_status(app, 'sup-t2', 'failed')
+    inst = wait_instance_status(app, sup_id, 'failed')
     expect(inst).not_to be_nil, 'supervisor did not hit the intensity cap'
     expect(find_child(app, 'a', 2)).not_to be_nil
   end
@@ -132,9 +127,9 @@ RSpec.describe 'Supervisor' do
       ]
     )
     app.register(sup)
-    sup.start(app)
+    sup_id = sup.start(app)
 
-    inst = wait_supervisor_status(app, 'sup-t3', 'completed')
+    inst = wait_instance_status(app, sup_id, 'completed')
     expect(inst).not_to be_nil, 'supervisor did not complete'
     expect(find_child(app, 'a', 2)).to be_nil
   end

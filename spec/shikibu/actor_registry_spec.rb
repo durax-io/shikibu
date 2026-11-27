@@ -5,6 +5,11 @@ RSpec.describe 'Actor registry' do
   let(:iid) { "wf-#{SecureRandom.hex(6)}" }
   let(:other_iid) { "wf-#{SecureRandom.hex(6)}" }
 
+  after do
+    storage.close
+    TestDatabase.cleanup
+  end
+
   before do
     storage.save_workflow_definition(
       workflow_name: 'wf', source_hash: 'h1', source_code: 'def execute; end'
@@ -25,7 +30,7 @@ RSpec.describe 'Actor registry' do
     expect(storage.whereis_actor('nope')).to be_nil
 
     expect { storage.register_actor_name('order-actor', other_iid) }
-      .to raise_error(Sequel::DatabaseError)
+      .to raise_error(Shikibu::ActorNameTakenError)
 
     storage.unregister_actor_name('order-actor')
     storage.register_actor_name('order-actor', other_iid)
@@ -60,5 +65,43 @@ RSpec.describe 'Actor registry' do
     storage.update_instance_status(other_iid, 'failed')
     storage.emit_actor_down_for_terminated
     expect(storage.whereis_actor('named')).to be_nil
+  end
+
+  it 'frees the names of every terminated instance, monitored or not' do
+    storage.register_actor_name('lonely', other_iid)
+    storage.update_instance_status(other_iid, 'cancelled')
+    storage.emit_actor_down_for_terminated
+    expect(storage.whereis_actor('lonely')).to be_nil
+  end
+
+  it 'registration is idempotent for the holder and refuses another without aborting a transaction' do
+    storage.register_actor_name('svc', iid)
+    storage.register_actor_name('svc', iid)
+    storage.transaction do
+      expect { storage.register_actor_name('svc', other_iid) }.to raise_error(Shikibu::ActorNameTakenError)
+      storage.register_actor_name('svc2', other_iid)
+    end
+    expect([storage.whereis_actor('svc'), storage.whereis_actor('svc2')]).to eq([iid, other_iid])
+  end
+
+  it 'emits each DOWN exactly once when sweeps overlap' do
+    storage.monitor_actor(iid, other_iid, "mon:#{iid}")
+    storage.update_instance_status(other_iid, 'completed')
+    db = storage.db
+    monitor_reads = 0
+    allow(db).to receive(:[]).and_wrap_original do |m, *args|
+      monitor_reads += 1 if args == [:actor_monitors]
+      if monitor_reads == 2 && args == [:actor_monitors]
+        # A concurrent sweep consumed this monitor and emitted its DOWN
+        # after this sweep read it
+        m.call(:actor_monitors).delete
+        m.call(:channel_messages).insert(channel: "mon:#{iid}", message_id: SecureRandom.uuid,
+                                         data_type: 'json', data: '{"type":"DOWN"}', published_at: Time.now.utc)
+      end
+      m.call(*args)
+    end
+
+    expect(storage.emit_actor_down_for_terminated).to eq(0)
+    expect(db[:channel_messages].where(channel: "mon:#{iid}").count).to eq(1)
   end
 end

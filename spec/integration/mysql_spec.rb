@@ -2,6 +2,7 @@
 
 require 'spec_helper'
 require 'testcontainers'
+require_relative 'support'
 
 # MySQL Integration Tests using Testcontainers
 # Run with: RUN_INTEGRATION_TESTS=1 bundle exec rspec spec/integration/mysql_spec.rb
@@ -22,11 +23,9 @@ def setup_mysql_container
   )
   $mysql_container.with_exposed_ports(3306)
   $mysql_container.start
-  $mysql_container.wait_for_logs(/ready for connections/, timeout: 120)
-  # Wait for MySQL to fully initialize (timing issue)
-  sleep 5
   # Force IPv4 (127.0.0.1) instead of localhost which may resolve to IPv6
   $mysql_database_url = "mysql2://shikibu:shikibu_test@127.0.0.1:#{$mysql_container.mapped_port(3306)}/shikibu_test"
+  wait_for_database($mysql_database_url)
 end
 
 def cleanup_mysql_container

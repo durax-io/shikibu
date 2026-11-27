@@ -70,12 +70,14 @@ module Shikibu
         # Route event to workflow
         event_type = event[:type]
         target_instance_id = event[:shikibuinstanceid]
+        token = event[:capabilitytoken]
+        authorize_publish(event_type, target_instance_id, token)
 
         # Send event to waiting workflows (Point-to-Point or Broadcast)
         Shikibu.app.send_event(
           event_type,
           event[:data],
-          metadata: event,
+          metadata: event.except(:capabilitytoken),
           target_instance_id: target_instance_id
         )
 
@@ -86,10 +88,19 @@ module Shikibu
         end
 
         accepted
+      rescue ChannelPermissionError => e
+        forbidden(e.message)
       rescue JSON::ParserError
         bad_request('Invalid JSON')
       rescue StandardError => e
         internal_error(e.message)
+      end
+
+      # A sealed channel takes events only with a valid channel_pub token
+      # (the CloudEvents attribute capabilitytoken), like a publish.
+      def authorize_publish(event_type, target_instance_id, token)
+        channel = target_instance_id ? "#{event_type}:#{target_instance_id}" : event_type.to_s
+        Channels.enforce_capability(Shikibu.app.storage, 'channel_pub', channel, token)
       end
 
       def handle_status(instance_id)
@@ -138,6 +149,7 @@ module Shikibu
             type: request.get_header('HTTP_CE_TYPE'),
             specversion: request.get_header('HTTP_CE_SPECVERSION') || '1.0',
             shikibuinstanceid: request.get_header('HTTP_CE_SHIKIBUINSTANCEID'),
+            capabilitytoken: request.get_header('HTTP_CE_CAPABILITYTOKEN'),
             data: JSON.parse(body, symbolize_names: true)
           }
         end
@@ -179,6 +191,10 @@ module Shikibu
 
       def bad_request(message)
         json_response(400, { error: message })
+      end
+
+      def forbidden(message)
+        json_response(403, { error: message, error_type: 'Forbidden', retryable: false })
       end
 
       def not_found

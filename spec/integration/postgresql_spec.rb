@@ -2,6 +2,7 @@
 
 require 'spec_helper'
 require 'testcontainers'
+require_relative 'support'
 
 # PostgreSQL Integration Tests using Testcontainers
 # Run with: bundle exec rspec spec/integration/postgresql_spec.rb
@@ -21,11 +22,9 @@ def setup_postgres_container
   )
   $pg_container.with_exposed_ports(5432)
   $pg_container.start
-  $pg_container.wait_for_logs(/database system is ready to accept connections/, timeout: 60)
-  # Wait for PostgreSQL to fully initialize (timing issue)
-  sleep 3
   # Force IPv4 (127.0.0.1) instead of localhost which may resolve to IPv6
   $pg_database_url = "postgres://shikibu:shikibu_test@127.0.0.1:#{$pg_container.mapped_port(5432)}/shikibu_test"
+  wait_for_database($pg_database_url, timeout: 60)
 end
 
 def cleanup_postgres_container

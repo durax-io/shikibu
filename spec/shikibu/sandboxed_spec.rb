@@ -102,7 +102,7 @@ RSpec.describe 'Sandboxed actors' do
     expect(parent_instance[:output_data][:outcome]).to eq('allowed')
   end
 
-  it 'propagates sandboxing across recur continuations' do
+  it 'keeps sandboxing when the same instance recurs' do
     wf = Class.new(Shikibu::Workflow) do
       workflow_name 'sandboxed_recur_spec'
 
@@ -113,12 +113,12 @@ RSpec.describe 'Sandboxed actors' do
     end
     app.register(wf)
 
-    original_id = wf.start(app, sandboxed: true)
+    instance_id = wf.start(app, sandboxed: true)
     rows = app.storage.list_instances(workflow_name: 'sandboxed_recur_spec')
-    expect(rows.length).to eq(2)
-    expect(rows.map { |row| row[:sandboxed] }).to all(be true)
-    continuation = rows.find { |row| row[:instance_id] != original_id }
-    expect(continuation[:continued_from]).to eq(original_id)
+    expect(rows.map { |row| row[:instance_id] }).to eq([instance_id])
+    expect(rows.first[:sandboxed]).to be true
+    expect(rows.first[:status]).to eq('recurred')
+    expect(rows.first[:input_data]).to eq({ count: 1 })
   end
 
   it 'propagates sandboxing to supervised children' do

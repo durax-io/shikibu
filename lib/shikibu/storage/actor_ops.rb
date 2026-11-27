@@ -5,17 +5,34 @@ module Shikibu
     # Actor name registry + monitors (Erlang register/whereis/monitor).
     # Mixed into SequelStorage — shares @db and helpers.
     module ActorOps
-      # Bind a unique actor name to an instance. Raises on name conflict.
+      # Bind a unique actor name to an instance. Idempotent for the holder;
+      # raises ActorNameTakenError when another instance holds the name. A
+      # conflicting insert is skipped, not rescued: on PostgreSQL a unique
+      # violation would abort an enclosing transaction.
       def register_actor_name(name, instance_id, framework: FRAMEWORK)
-        @db[:actor_names].insert(
+        names = @db[:actor_names]
+        names = mysql? ? names.on_duplicate_key_update(name: Sequel[:name]) : names.insert_conflict
+        names.insert(
           name: name, instance_id: instance_id, framework: framework,
           created_at: current_timestamp
         )
+        holder = whereis_actor(name)
+        raise ActorNameTakenError, "actor name '#{name}' is bound to #{holder}" unless holder == instance_id
       end
 
       # Remove an actor name binding (idempotent).
       def unregister_actor_name(name)
         @db[:actor_names].where(name: name).delete
+      end
+
+      # Unbind name only if owner holds it: one conditional DELETE. A name
+      # bound to another instance raises NotOwnerError; an unbound name is a
+      # no-op.
+      def unregister_own_actor_name(name, owner)
+        return if @db[:actor_names].where(name: name, instance_id: owner).delete.positive?
+
+        holder = whereis_actor(name)
+        raise NotOwnerError, "actor name '#{name}' is bound to #{holder}" if holder
       end
 
       # Resolve an actor name to an instance ID (nil if unbound).
@@ -26,22 +43,10 @@ module Shikibu
 
       # Register that watcher is notified on channel when target terminates.
       def monitor_actor(watcher_instance_id, target_instance_id, channel)
-        if @db.database_type == :postgres
-          @db[:actor_monitors].insert_conflict(
-            target: %i[watcher_instance_id target_instance_id]
-          ).insert(
-            watcher_instance_id: watcher_instance_id,
-            target_instance_id: target_instance_id,
-            channel: channel, created_at: current_timestamp
-          )
-        else
-          # MySQL and SQLite both accept Sequel's insert_ignore
-          @db[:actor_monitors].insert_ignore.insert(
-            watcher_instance_id: watcher_instance_id,
-            target_instance_id: target_instance_id,
-            channel: channel, created_at: current_timestamp
-          )
-        end
+        insert_unless_exists(:actor_monitors, %i[watcher_instance_id target_instance_id],
+                             watcher_instance_id: watcher_instance_id,
+                             target_instance_id: target_instance_id,
+                             channel: channel, created_at: current_timestamp)
       end
 
       # Remove a monitor registration (idempotent).
@@ -52,35 +57,40 @@ module Shikibu
       end
 
       # Publish DOWN messages for monitored actors already in a terminal
-      # status, then remove their monitor rows and free their names — all in
-      # one transaction (leader sweep, safe to run repeatedly).
+      # status (recurred is alive) and remove their monitor rows, then free the names of every
+      # terminated instance, monitored or not — all in one transaction
+      # (leader sweep, safe to run repeatedly). A monitor row is deleted
+      # before its DOWN is published and only the delete that removed it
+      # publishes, so overlapping sweeps emit each DOWN exactly once.
       # Returns the number of notifications emitted.
       def emit_actor_down_for_terminated
-        @db.transaction do
+        immediate_transaction do
           rows = @db[:actor_monitors]
                  .join(:workflow_instances, instance_id: :target_instance_id)
-                 .where(status: %w[completed failed cancelled recurred])
+                 .where(status: Status::TERMINAL)
                  .select(
                    Sequel[:actor_monitors][:id].as(:id),
                    Sequel[:actor_monitors][:target_instance_id].as(:target_instance_id),
                    Sequel[:actor_monitors][:channel].as(:channel),
                    Sequel[:workflow_instances][:status].as(:status)
                  ).all
-          return 0 if rows.empty?
 
           now = current_timestamp
-          rows.each do |m|
+          emitted = rows.count do |m|
+            next false unless @db[:actor_monitors].where(id: m[:id]).delete == 1
+
             payload = JSON.generate('type' => 'DOWN', 'actor' => m[:target_instance_id],
                                     'status' => m[:status])
             @db[:channel_messages].insert(
               channel: m[:channel], message_id: SecureRandom.uuid,
               data_type: 'json', data: payload, published_at: now
             )
-            @db[:actor_monitors].where(id: m[:id]).delete
+            true
           end
-          targets = rows.map { |m| m[:target_instance_id] }.uniq
-          @db[:actor_names].where(instance_id: targets).delete
-          rows.size
+          # A recurred instance's lineage lives on: its names are not freed
+          terminated = @db[:workflow_instances].where(status: %w[completed failed cancelled]).select(:instance_id)
+          @db[:actor_names].where(instance_id: terminated).delete
+          emitted
         end
       end
 
@@ -98,21 +108,21 @@ module Shikibu
         @db[:actor_capabilities].where(id: capability_id).delete
       end
 
-      # True if a non-expired grant exists for (kind, target, secret_hash).
+      # Remove a capability grant only if owner issued it (granted_by): one
+      # conditional DELETE. A grant issued by another instance raises
+      # NotOwnerError; an unknown ID is a no-op.
+      def revoke_own_capability(capability_id, owner)
+        return if @db[:actor_capabilities].where(id: capability_id, granted_by: owner).delete.positive?
+
+        row = @db[:actor_capabilities].where(id: capability_id).first
+        raise NotOwnerError, "capability #{capability_id} was issued by #{row[:granted_by]}" if row
+      end
 
       # Store data under its content hash (idempotent CAS write).
       def put_blob(hash, data, created_by: nil)
-        if @db.database_type == :postgres
-          @db[:payload_blobs].insert_conflict(target: :hash).insert(
-            hash: hash, data: Sequel.blob(data), size_bytes: data.bytesize,
-            created_by: created_by, created_at: current_timestamp
-          )
-        else
-          @db[:payload_blobs].insert_ignore.insert(
-            hash: hash, data: Sequel.blob(data), size_bytes: data.bytesize,
-            created_by: created_by, created_at: current_timestamp
-          )
-        end
+        insert_unless_exists(:payload_blobs, :hash,
+                             hash: hash, data: Sequel.blob(data), size_bytes: data.bytesize,
+                             created_by: created_by, created_at: current_timestamp)
       end
 
       # Return the blob for hash (nil if absent).
@@ -150,10 +160,16 @@ module Shikibu
       def fs_put(path, data, owner, expected_version)
         n = if expected_version.zero?
               begin
-                @db[:actor_fs].insert(
-                  path: path, owner: owner, data: Sequel.blob(data), version: 1,
-                  created_at: current_timestamp, updated_at: current_timestamp
-                )
+                # Savepoint: a create conflict must not abort the enclosing
+                # activity transaction (PostgreSQL). The insert's return value
+                # is adapter-specific (PG: the path), so count it explicitly.
+                @db.transaction(savepoint: true) do
+                  @db[:actor_fs].insert(
+                    path: path, owner: owner, data: Sequel.blob(data), version: 1,
+                    created_at: current_timestamp, updated_at: current_timestamp
+                  )
+                end
+                1
               rescue Sequel::UniqueConstraintViolation
                 0
               end
@@ -177,7 +193,9 @@ module Shikibu
       # ordered by path. LIKE metachars in prefix are matched literally.
       def fs_list(prefix)
         escaped = prefix.gsub(/[\\%_]/) { |c| "\\#{c}" }
-        @db[:actor_fs].where(Sequel.like(:path, "#{escaped}%", '\\'))
+        # Backslash is the LIKE escape on every dialect (Sequel adds
+        # ESCAPE '\' where it is not the default).
+        @db[:actor_fs].where(Sequel.like(:path, "#{escaped}%"))
                       .select(:path, :owner, :version).order(:path).all
       end
 
@@ -187,12 +205,27 @@ module Shikibu
                            .select(:size_bytes, :created_by, :created_at).first
       end
 
-      # Remove expired capability grants (leader sweep). Returns count.
+      # Remove expired capability grants (leader sweep), except that the
+      # newest grant of a (kind, target) stays unless another grant that is
+      # unexpired or newer (created_at, then id) remains: an expired grant
+      # still seals its channel, only a revoke re-opens it. The doomed ids
+      # go through a derived table because MySQL cannot read the DELETE's
+      # target table in a subquery (error 1093). Returns count.
       def delete_expired_capabilities
-        @db[:actor_capabilities]
-          .exclude(expires_at: nil)
-          .where { expires_at <= Time.now.utc }
-          .delete
+        now = Time.now.utc
+        grant = Sequel[:actor_capabilities]
+        other = Sequel[:other]
+        supersedes = Sequel.|(
+          Sequel.expr(other[:expires_at] => nil), other[:expires_at] > now,
+          other[:created_at] > grant[:created_at],
+          Sequel.&(Sequel.expr(other[:created_at] => grant[:created_at]), other[:id] > grant[:id])
+        )
+        siblings = @db[Sequel[:actor_capabilities].as(:other)]
+                   .where(other[:kind] => grant[:kind], other[:target] => grant[:target])
+                   .where(supersedes)
+        doomed = @db[:actor_capabilities].exclude(expires_at: nil).where { expires_at <= now }
+                                         .where(siblings.exists).select(:id)
+        @db[:actor_capabilities].where(id: @db.from(doomed.as(:doomed)).select(:id)).delete
       end
 
       # Insert a new open task on a channel + "task_posted" notice on
@@ -246,15 +279,22 @@ module Shikibu
       end
 
       # Mark a claimed task done/failed. Only the claimant may transition —
-      # raises TaskConflictError otherwise.
+      # raises TaskConflictError otherwise. Settling it again into the same
+      # state (same claimant) is an idempotent no-op.
       def complete_task(task_id:, claimant:, result: nil, failed: false)
+        state = failed ? 'failed' : 'done'
         n = @db[:actor_tasks]
             .where(id: task_id, claimed_by: claimant, state: 'claimed')
-            .update(state: failed ? 'failed' : 'done', result: result,
+            .update(state: state, result: result,
                     updated_at: current_timestamp)
-        raise TaskConflictError, "actor_tasks conflict: #{task_id}" if n.zero?
+        if n.zero?
+          current = @db[:actor_tasks].where(id: task_id).first
+          raise TaskNotFoundError, "actor_tasks: no task #{task_id}" if current.nil?
+          return nil if current[:claimed_by] == claimant && current[:state] == state
 
-        state = failed ? 'failed' : 'done'
+          raise TaskConflictError, "actor_tasks conflict: #{task_id}"
+        end
+
         channel = @db[:actor_tasks].where(id: task_id).get(:channel)
         publish_message(channel: "#{channel}:tasks",
                         data: { type: 'task_state', task_id: task_id, state: state })
@@ -268,15 +308,23 @@ module Shikibu
       end
 
       # Return messages on channel published after the message_id cursor
-      # (nil reads all, oldest first).
+      # (nil or "" reads all, oldest first). A cursor that is not a message
+      # of this channel raises CursorNotFoundError.
       def channel_messages_since(channel, message_id = nil)
         ds = @db[:channel_messages].where(channel: channel).order(:id)
-        if message_id
-          cursor_id = @db[:channel_messages].where(message_id: message_id)
-                                            .get(:id)
-          ds = ds.where { id > (cursor_id || 0) } if cursor_id
-        end
-        ds.all
+        return ds.all if message_id.nil? || message_id == ''
+
+        cursor_id = @db[:channel_messages].where(channel: channel, message_id: message_id).get(:id)
+        raise CursorNotFoundError, "no message #{message_id} on channel #{channel}" unless cursor_id
+
+        ds.where { id > cursor_id }.all
+      end
+
+      # Return messages on channel with a row id above after_id (0 = all),
+      # oldest first. Unlike channel_messages_since it needs no surviving
+      # cursor message.
+      def channel_messages_after(channel, after_id)
+        @db[:channel_messages].where(channel: channel).where { id > after_id }.order(:id).all
       end
     end
   end

@@ -214,12 +214,12 @@ module Shikibu
     # @return [Object] Activity result
     # @raise [ArgumentError] If returns is not a valid typed class
     def activity(name, retry_policy: nil, returns: nil, &)
+      ctx.raise_if_run_aborted!
       if returns && !TypedPayload.typed_class?(returns)
         raise ArgumentError, "returns: must be a typed class (Dry::Struct, Data, or duck-typed), got #{returns.inspect}"
       end
 
       activity_id = ctx.generate_activity_id(name.to_s)
-      ctx.current_activity_id = activity_id
 
       # Check for cached result during replay
       if ctx.replaying? && ctx.cached_result?(activity_id)
@@ -246,8 +246,6 @@ module Shikibu
       result = execute_activity(activity_id, name.to_s, retry_policy || RetryPolicy.default, &)
       ctx.record_last_activity_id(activity_id)
       result
-    ensure
-      ctx.current_activity_id = nil
     end
 
     # Register a compensation action to run on failure (Romancy/Edda compatible)
@@ -307,20 +305,20 @@ module Shikibu
       ctx.unsubscribe(channel)
     end
 
-    def receive(channel, timeout: nil, mode: ChannelMode::BROADCAST)
-      ctx.receive(channel, timeout: timeout, mode: mode)
+    def receive(channel, timeout: nil, mode: ChannelMode::BROADCAST, capability_token: nil)
+      ctx.receive(channel, timeout: timeout, mode: mode, capability_token: capability_token)
     end
 
-    def try_receive(channel, mode: ChannelMode::BROADCAST)
-      ctx.try_receive(channel, mode: mode)
+    def try_receive(channel, mode: ChannelMode::BROADCAST, capability_token: nil)
+      ctx.try_receive(channel, mode: mode, capability_token: capability_token)
     end
 
-    def publish(channel, data, metadata: nil)
-      ctx.publish(channel, data, metadata: metadata)
+    def publish(channel, data, metadata: nil, capability_token: nil)
+      ctx.publish(channel, data, metadata: metadata, capability_token: capability_token)
     end
 
-    def send_to(target_instance_id, channel, data, metadata: nil)
-      ctx.send_to(target_instance_id, channel, data, metadata: metadata)
+    def send_to(target_instance_id, channel, data, metadata: nil, capability_token: nil)
+      ctx.send_to(target_instance_id, channel, data, metadata: metadata, capability_token: capability_token)
     end
 
     def recur(**new_input)
@@ -433,14 +431,23 @@ module Shikibu
 
       loop do
         attempt += 1
+        # Only an error from the body is the activity's outcome. One while
+        # beginning, recording or committing the attempt is a storage error:
+        # the run ends instead and a later run executes the activity again.
+        phase = :body # a hook error stays an activity failure
 
         begin
           # Call hooks
           ctx.hooks&.on_activity_start&.call(ctx.instance_id, activity_id, name, attempt)
 
-          # Execute activity and record result atomically in a transaction
-          result = ctx.storage.transaction do
-            res = block.call
+          # Execute activity and record result atomically in a transaction.
+          # current_activity_id marks the executing body (FS gate, direct
+          # kernel calls).
+          phase = :begin
+          result = ctx.storage.attempt_transaction do
+            phase = :body
+            res = with_activity_body(activity_id, &block)
+            phase = :record
 
             # Record successful result (atomic with activity execution)
             record_activity_completed(
@@ -461,34 +468,22 @@ module Shikibu
           ctx.hooks&.on_activity_complete&.call(ctx.instance_id, activity_id, name, result, false)
 
           return result
+        rescue LockLostError => e
+          # Lease lost: abort the run without retrying or further writes
+          ctx.poison_run!(e)
+          raise
+        rescue WorkflowCancelledError
+          # Cancellation ends the run; it is never an activity failure.
+          raise
         rescue StandardError => e
+          raise if ctx.storage.nested_write_conflict?(e) # the outer attempt restarts
+
+          ctx.abort_run!(e) unless phase == :body
           last_error = e
 
           # Check if retryable
           unless retry_policy.retryable?(e) && retry_policy.should_retry?(attempt, started_at)
-            # Record failure
-            ctx.storage.append_history(
-              lock_id: ctx.lock_id,
-              instance_id: ctx.instance_id,
-              activity_id: activity_id,
-              event_type: EventType::ACTIVITY_FAILED,
-              event_data: {
-                error_type: e.class.name,
-                error_message: e.message,
-                attempts: attempt
-              }
-            )
-
-            # Cache for replay
-            ctx.cache_result(activity_id, {
-                               event_type: EventType::ACTIVITY_FAILED,
-                               error_type: e.class.name,
-                               error_message: e.message
-                             })
-
-            # Call hooks
-            ctx.hooks&.on_activity_failed&.call(ctx.instance_id, activity_id, name, e, attempt)
-
+            record_activity_failure(activity_id, name, e, attempt)
             raise
           end
 
@@ -502,19 +497,63 @@ module Shikibu
       end
     end
 
+    # Record the failure the activity gave up with. Failing to record it is
+    # a storage error, not an outcome: the run ends (lock loss included).
+    def record_activity_failure(activity_id, name, error, attempt)
+      begin
+        ctx.storage.append_history(
+          lock_id: ctx.lock_id,
+          instance_id: ctx.instance_id,
+          activity_id: activity_id,
+          event_type: EventType::ACTIVITY_FAILED,
+          event_data: {
+            error_type: error.class.name,
+            error_message: error.message,
+            attempts: attempt
+          }
+        )
+      rescue LockLostError => e
+        ctx.poison_run!(e)
+        raise
+      rescue StandardError => e
+        ctx.abort_run!(e)
+      end
+      ctx.cache_result(activity_id, {
+                         event_type: EventType::ACTIVITY_FAILED,
+                         error_type: error.class.name,
+                         error_message: error.message
+                       })
+      ctx.hooks&.on_activity_failed&.call(ctx.instance_id, activity_id, name, error, attempt)
+    end
+
+    def with_activity_body(activity_id)
+      previous = ctx.current_activity_id
+      ctx.current_activity_id = activity_id
+      yield
+    ensure
+      ctx.current_activity_id = previous
+    end
+
     def handle_cached_result(activity_id, cached)
       name = activity_id.split(':').first
       ctx.hooks&.on_activity_complete&.call(ctx.instance_id, activity_id, name, cached[:result], true)
     end
 
+    # Rebuild a recorded activity failure as its error class; a name that is
+    # not a StandardError class (or cannot take just a message) replays as a
+    # StandardError with the recorded message.
     def reconstruct_error(cached)
       error_class = begin
-        Object.const_get(cached[:error_type])
-      rescue StandardError
-        StandardError
+        Object.const_get(cached[:error_type].to_s)
+      rescue NameError
+        nil
       end
-
-      error_class.new(cached[:error_message])
+      error_class = StandardError unless error_class.is_a?(Class) && error_class <= StandardError
+      begin
+        error_class.new(cached[:error_message])
+      rescue ArgumentError
+        StandardError.new(cached[:error_message])
+      end
     end
   end
 end

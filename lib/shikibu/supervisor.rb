@@ -9,12 +9,13 @@ module Shikibu
   # for the full design notes. Key points:
   #
   # - Restart = new instance, deterministic generation id "{sup}:{name}:gN"
-  # - Poll is authoritative (no monitor/DOWN dependency — shikibu recur
-  #   continues on a NEW instance, so direct-channel subscriptions would
-  #   not survive iterations; sleep bounds the poll interval instead)
+  # - Poll is authoritative (no monitor/DOWN dependency — recur deletes
+  #   channel subscriptions between iterations, so sleep bounds the poll
+  #   interval instead)
   # - 'recurred' counts as alive
-  # - Restarting a live child cancels it best-effort, then spawns the
-  #   replacement generation immediately
+  # - Restarting a live child cancels it conditionally (stop_child): one
+  #   that ended on its own meanwhile is judged by its actual status, and
+  #   one that is already winding down (compensating) is left for the next sync
   # - History stays bounded because each iteration ends in recur
   #
   # Usage:
@@ -96,20 +97,59 @@ module Shikibu
       [statuses, restart, dead_idx]
     end
 
-    # Step 2: expand the restart set per strategy.
+    # Step 2: expand the restart set per strategy. A temporary sibling
+    # caught in the cascade is stopped, never restarted (SEMANTICS §7; OTP
+    # does the same). Returns the indexes of the children to stop.
     def self.expand_restart_set(strategy, state_children, restart, dead_idx)
-      return if dead_idx.negative?
+      return [] if dead_idx.negative?
 
-      case strategy
-      when ONE_FOR_ALL
-        state_children.each_with_index do |c, i|
-          restart[i] = true unless c['terminal']
-        end
-      when REST_FOR_ONE
-        (dead_idx...state_children.length).each do |i|
-          restart[i] = true unless state_children[i]['terminal']
+      cascade = case strategy
+                when ONE_FOR_ALL then 0...state_children.length
+                when REST_FOR_ONE then dead_idx...state_children.length
+                else []
+                end
+      stop = []
+      cascade.each do |i|
+        c = state_children[i]
+        next if c['terminal'] || restart[i]
+
+        if c['spec']['restart'] == TEMPORARY
+          stop << i unless c['instance_id'].to_s.empty?
+        else
+          restart[i] = true
         end
       end
+      stop
+    end
+
+    # Step 2b: stop the cascaded temporary siblings and retire them with
+    # the status they ended in.
+    def self.stop_children(storage, state_children, stop)
+      stop.each do |i|
+        c = state_children[i]
+        status, stopped = stop_child(storage, c['instance_id'])
+        next unless stopped
+
+        c['terminal'] = true
+        c['final_status'] = status
+      end
+    end
+
+    # Cancel a live child the supervisor replaces or stops (dropping its
+    # timers/subscriptions) and answer [status, stopped]. The cancel is
+    # conditional: a child no longer cancellable ended on its own between
+    # the sync's read and the cancel, and its actual status, not an assumed
+    # cancellation, is what its restart mode applies to. One already winding
+    # down (compensating) is not stopped; the next sync sees its outcome.
+    # Any other failure raises and aborts the sync.
+    def self.stop_child(storage, instance_id)
+      return [Status::CANCELLED, true] if storage.cancel_instance(instance_id)
+
+      inst = storage.get_instance(instance_id)
+      return [Status::FAILED, true] unless inst # row missing: treat as crashed
+
+      status = inst[:status].to_s
+      [status, DEAD.include?(status)]
     end
 
     # Step 3: restart flagged children — cancel if alive, spawn next
@@ -120,7 +160,18 @@ module Shikibu
         next unless restart[i]
 
         initial = c['instance_id'].to_s.empty?
-        storage.update_instance_status(c['instance_id'], 'cancelled') if !initial && !DEAD.include?(statuses[i])
+        if !initial && !DEAD.include?(statuses[i])
+          status, stopped = stop_child(storage, c['instance_id'])
+          next unless stopped
+
+          unless needs_restart?(c['spec']['restart'], status)
+            # It ended on its own before the cancel landed (a transient
+            # child completing normally): its restart mode decides
+            c['terminal'] = true
+            c['final_status'] = status
+            next
+          end
+        end
         gen = c['generation'].to_i + 1
         c['instance_id'] = "#{sup_instance_id}:#{c['spec']['name']}:g#{gen}"
         c['generation'] = gen
@@ -132,18 +183,19 @@ module Shikibu
 
     def self.spawn_child(storage, child, parent_instance_id: nil)
       child_class = Shikibu.workflow_registry[child['spec']['workflow']]
-      source_hash = child_class ? child_class.source_hash : ''
-      unless source_hash.empty?
-        storage.save_workflow_definition(
-          workflow_name: child['spec']['workflow'],
-          source_hash: source_hash,
-          source_code: child_class.source_code
-        )
-      end
+      # The instance row references its workflow definition; an unknown
+      # class has none to reference.
+      raise WorkflowNotRegisteredError, child['spec']['workflow'] unless child_class
+
+      storage.save_workflow_definition(
+        workflow_name: child['spec']['workflow'],
+        source_hash: child_class.source_hash,
+        source_code: child_class.source_code
+      )
       storage.create_instance(
         instance_id: child['instance_id'],
         workflow_name: child['spec']['workflow'],
-        source_hash: source_hash,
+        source_hash: child_class.source_hash,
         owner_service: 'supervisor',
         input_data: child['spec']['input'],
         status: 'running',
@@ -156,7 +208,7 @@ module Shikibu
     def self.sync_pass(storage, sup_instance_id, state_children, strategy)
       state_children = state_children.map(&:dup)
       statuses, restart, dead_idx = classify(storage, state_children)
-      expand_restart_set(strategy, state_children, restart, dead_idx)
+      stop_children(storage, state_children, expand_restart_set(strategy, state_children, restart, dead_idx))
       restarted = respawn(storage, sup_instance_id, state_children, statuses, restart)
       {
         'children' => state_children,
