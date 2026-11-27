@@ -265,7 +265,7 @@ end
 
 ## Replay Safety
 
-Called from workflow code, `publish`, `send_to` and `try_receive` are recorded steps. They run once, and a replay returns the recorded result instead of publishing or reading again. A run that lost its lock to another worker publishes nothing: the run is aborted (`Shikibu::RunAbortedError`, which derives from `Exception`, so `rescue => e` does not catch it; do not rescue it), and a later run replays the instance. Inside an `activity` block they run directly, and the activity is what is recorded; waiting subscribers are woken after the activity commits.
+Called from workflow code, `publish`, `send_to` and `try_receive` are recorded steps. They run once, and a replay returns the recorded result instead of publishing or reading again. A run that lost its lock to another worker publishes nothing: the call raises `Shikibu::LockLostError`, the run is aborted (every later primitive raises `Shikibu::RunAbortedError`), and a later run replays the instance. Inside an `activity` block they run directly, and the activity is what is recorded; waiting subscribers are woken after the activity commits.
 
 ## Sealed Channels
 

@@ -106,7 +106,7 @@ An instance that is running its compensations (`compensating`) cannot be cancell
 
 ## Aborted Runs
 
-A run that loses its lock, is shut down, or hits a database error inside a kernel primitive is aborted (`Shikibu::RunAbortedError`, which derives from `Exception`; do not rescue it). The instance is not failed and nothing is compensated: it stays `running` and a later run replays it.
+A run that loses its lock, is shut down, or hits a database error inside a kernel primitive is aborted (a lost lock raises `Shikibu::LockLostError`, a database error `Shikibu::RunAbortedError`, which derives from `Exception`; do not rescue either). The instance is not failed and nothing is compensated: it stays `running` and a later run replays it.
 
 ## Crash Recovery
 

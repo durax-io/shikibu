@@ -249,7 +249,7 @@ Shikibu records various event types:
 
 ## Aborted Runs
 
-A run that loses its lock, is shut down, or hits a database error inside a kernel primitive is aborted. It is not failed and nothing is compensated; the instance stays `running` and a later run replays it. Workflow code sees `Shikibu::RunAbortedError`, which derives from `Exception`, so `rescue => e` does not swallow it. Do not rescue it.
+A run that loses its lock, is shut down, or hits a database error inside a kernel primitive is aborted. It is not failed and nothing is compensated; the instance stays `running` and a later run replays it. A database error raises `Shikibu::RunAbortedError`, and so does every later primitive or activity of the run; a lost lock first raises `Shikibu::LockLostError`. `RunAbortedError` derives from `Exception`, so `rescue => e` does not swallow it. Do not rescue either error.
 
 Only kernel errors that carry a code are recorded as step results: `task_conflict`, `task_not_found`, `actor_name_taken`, `fs_conflict`, `sandboxed`, `channel_forbidden`, `not_owner`, `cursor_not_found` and `invalid_argument`. A replay raises the recorded error again. An activity that gives up is recorded as failed (`ActivityFailed`) and a replay raises the recorded error.
 
