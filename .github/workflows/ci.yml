@@ -22,6 +22,13 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Leases, deadlines and expiries must not depend on the host zone
+        tz: ['UTC', 'America/Los_Angeles', 'Asia/Tokyo']
+    env:
+      TZ: ${{ matrix.tz }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -30,8 +37,48 @@ jobs:
         with:
           ruby-version: '3.3'
           bundler-cache: true
-      - name: Run unit tests
+      - name: Run unit tests (TZ=${{ matrix.tz }})
         run: bundle exec rspec --exclude-pattern 'spec/integration/**/*'
+
+  # The unit specs again on PostgreSQL and MySQL (spec/support/multidb.rb)
+  multidb-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - db: postgresql
+            url: postgres://postgres:postgres@127.0.0.1:5432/shikibu_multidb
+          - db: mysql
+            url: mysql2://root:root@127.0.0.1:3306/shikibu_multidb
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports: ['3306:3306']
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -proot" --health-interval 5s
+          --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+      - name: Run unit specs on ${{ matrix.db }}
+        env:
+          SHIKIBU_TEST_URL: ${{ matrix.url }}
+        run: bundle exec rspec -r ./spec/support/multidb.rb spec/shikibu
 
   integration-test:
     runs-on: ubuntu-latest
@@ -47,3 +94,6 @@ jobs:
         run: RUN_INTEGRATION_TESTS=1 bundle exec rspec spec/integration/postgresql_spec.rb
       - name: Run MySQL integration tests
         run: RUN_INTEGRATION_TESTS=1 bundle exec rspec spec/integration/mysql_spec.rb
+      # Servers whose default zone is east of UTC, driven from a process west of it
+      - name: Run non-UTC server zone tests
+        run: TZ=America/Los_Angeles RUN_INTEGRATION_TESTS=1 bundle exec rspec spec/integration/timezone_spec.rb
