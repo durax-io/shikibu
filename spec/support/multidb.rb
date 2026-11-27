@@ -20,9 +20,27 @@ module MultiDBReset
     admin = uri.dup
     admin.path = uri.scheme.start_with?('postgres') ? '/postgres' : '/'
     Sequel.connect(admin.to_s) do |db|
-      force = db.database_type == :postgres ? ' WITH (FORCE)' : ''
-      db.run("DROP DATABASE IF EXISTS #{name}#{force}")
+      if db.database_type == :postgres
+        db.run("DROP DATABASE IF EXISTS #{name} WITH (FORCE)")
+      else
+        close_connections(db, name)
+        db.run("DROP DATABASE IF EXISTS #{name}")
+      end
       db.run("CREATE DATABASE #{name}")
+    end
+  end
+
+  # MySQL keeps the connections to a dropped database open, and an earlier
+  # example's connections would pile up to max_connections (PostgreSQL's
+  # FORCE closes them). A connection idle in a transaction would also block
+  # the DROP on its metadata locks.
+  def self.close_connections(db, name)
+    ids = db.fetch('SELECT id FROM information_schema.processlist WHERE db = ? AND id <> CONNECTION_ID()', name)
+            .map { |row| row[:id] }
+    ids.each do |id|
+      db.run("KILL #{Integer(id)}")
+    rescue Sequel::DatabaseError
+      nil # it ended meanwhile
     end
   end
 end
