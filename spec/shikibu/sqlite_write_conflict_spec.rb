@@ -63,8 +63,8 @@ class WcNestedWorkflow < Shikibu::Workflow
   def execute
     activity(:outer, retry_policy: Shikibu::RetryPolicy.none) do
       $wc_attempts[:outer] += 1
-      # The inner activity keeps the default retry policy: its conflict must
-      # still go to the outer attempt instead of being retried in place.
+      # The nested activity has no retry policy of its own: its conflict is
+      # the outer attempt's error and restarts the outer attempt as a whole.
       activity(:inner) do
         $wc_attempts[:inner] += 1
         raise SQLite3::BusyException, 'database is locked' if $wc_attempts[:inner] == 1

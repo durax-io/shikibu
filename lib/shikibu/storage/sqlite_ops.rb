@@ -14,8 +14,10 @@ module Shikibu
       # SQLITE_BUSY_SNAPSHOT under WAL) when another connection wrote in
       # between; the attempt is rolled back and run again in a new
       # transaction, up to MAX_WRITE_CONFLICT_RESTARTS times. A restart is not
-      # a retry. Nested in another activity's transaction the error goes up to
-      # the outer attempt, which restarts as a whole.
+      # a retry. When an attempt runs inside a transaction it did not begin,
+      # the error goes up to that transaction's owner. A nested activity no
+      # longer has attempts of its own: a write conflict in its body is an
+      # error of the outer attempt, which restarts as a whole.
       def attempt_transaction(&)
         return transaction(&) if @db.database_type != :sqlite || in_transaction?
 
@@ -31,9 +33,10 @@ module Shikibu
         end
       end
 
-      # A write conflict of an activity nested in another activity's
-      # transaction: the outer attempt restarts as a whole, so the inner one
-      # neither retries nor records it.
+      # A write conflict of an attempt running inside a transaction it did
+      # not begin: the transaction's owner handles it, so this attempt
+      # neither retries nor records it. A nested activity has no attempt of
+      # its own; a conflict in its body is the outer attempt's error.
       def nested_write_conflict?(error)
         @db.database_type == :sqlite && in_transaction? && write_conflict?(error)
       end

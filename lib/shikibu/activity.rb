@@ -31,6 +31,10 @@ module Shikibu
     # @return [Object] Activity result
     def call(ctx, **kwargs)
       ctx.raise_if_run_aborted!
+      # SEMANTICS §2: inside an activity body or compensation the call is
+      # part of the enclosing attempt: no id, history, hooks or retry policy.
+      return @block.call(ctx, **kwargs) if ctx.current_activity_id
+
       activity_id = ctx.generate_activity_id(@name)
 
       # Check for cached result during replay
@@ -51,8 +55,11 @@ module Shikibu
     # The attempt loop of Workflow#activity, for a standalone activity: only
     # an error from the body is the activity's outcome. One while beginning,
     # recording or committing the attempt is a storage error and ends the run
-    # (a later run executes the activity again); a write conflict inside
-    # another activity's transaction is left to that outer attempt.
+    # (a later run executes the activity again). If the attempt runs inside a
+    # transaction it did not begin, a write conflict is left to that
+    # transaction's owner. A nested activity no longer has attempts of its
+    # own: a write conflict in its body is an error of the outer attempt,
+    # which restarts.
     def execute_with_retry(ctx, activity_id, kwargs)
       attempt = 0
       started_at = Time.now

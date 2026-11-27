@@ -219,6 +219,10 @@ module Shikibu
         raise ArgumentError, "returns: must be a typed class (Dry::Struct, Data, or duck-typed), got #{returns.inspect}"
       end
 
+      # SEMANTICS §2: inside an activity body or compensation the call is
+      # part of the enclosing attempt: no id, history, hooks or retry policy.
+      return yield if ctx.current_activity_id
+
       activity_id = ctx.generate_activity_id(name.to_s)
 
       # Check for cached result during replay
@@ -476,7 +480,11 @@ module Shikibu
           # Cancellation ends the run; it is never an activity failure.
           raise
         rescue StandardError => e
-          raise if ctx.storage.nested_write_conflict?(e) # the outer attempt restarts
+          # This matters only for an attempt running inside a transaction it
+          # did not begin: that transaction's owner handles the conflict. A
+          # nested activity has no attempt of its own; a conflict in its body
+          # is an error of the outer attempt, which restarts.
+          raise if ctx.storage.nested_write_conflict?(e)
 
           ctx.abort_run!(e) unless phase == :body
           last_error = e
