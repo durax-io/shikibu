@@ -181,3 +181,50 @@ RSpec.describe Shikibu::Notify do
     end
   end
 end
+
+# A libpq connection must not be used from two threads at once: a LISTEN from
+# another thread while the listen thread waits on the same connection can hang
+# the caller forever. Needs PostgreSQL: SHIKIBU_TEST_URL=postgres://...
+RSpec.describe 'PostgreSQL notify listener threading' do
+  let(:url) { ENV.fetch('SHIKIBU_TEST_URL', '') }
+
+  before { skip 'needs PostgreSQL (SHIKIBU_TEST_URL)' unless url.start_with?('postgres') }
+
+  it 'runs a LISTEN for a channel subscribed after start on the listen thread' do
+    listener = Shikibu::Notify::PostgresNotifyListener.new(url)
+    listener.start
+    listens = Queue.new
+    connection = listener.instance_variable_get(:@connection)
+    allow(connection).to receive(:exec).and_wrap_original do |original, sql|
+      result = original.call(sql)
+      listens << Thread.current if sql.start_with?('LISTEN')
+      result
+    end
+    received = Queue.new
+
+    Timeout.timeout(5) { listener.subscribe('shikibu_late_channel') { |payload| received << payload } }
+    expect(Timeout.timeout(5) { listens.pop }).to equal(listener.instance_variable_get(:@listen_thread))
+
+    Sequel.connect(url) { |db| db.run("NOTIFY shikibu_late_channel, 'hello'") }
+    expect(Timeout.timeout(5) { received.pop }).to eq('hello')
+  ensure
+    listener&.stop
+  end
+
+  it 'registers the app handlers before the listener connects' do
+    app = Shikibu::App.new(database_url: url, service_name: 'notify-order', auto_migrate: true)
+    listener = app.notify_listener
+    channels_when_connecting = nil
+    allow(listener).to receive(:start).and_wrap_original do |original|
+      channels_when_connecting = listener.instance_variable_get(:@callbacks).keys
+      original.call
+    end
+
+    app.start
+
+    expect(channels_when_connecting).to include(Shikibu::Notify::Channel::WORKFLOW_RESUMABLE,
+                                                Shikibu::Notify::Channel::CHANNEL_MESSAGE)
+  ensure
+    app&.shutdown
+  end
+end

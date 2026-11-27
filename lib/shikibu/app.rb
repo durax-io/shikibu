@@ -100,13 +100,13 @@ module Shikibu
 
       @running = true
 
-      # Start notify listener before worker
-      @notify_listener&.start
-
       @worker = Worker.new(self)
 
-      # Register notification handlers
+      # Register the notification handlers before the listener connects: it
+      # LISTENs on them while connecting, before its thread owns the
+      # connection (a libpq connection must not be used from two threads).
       register_notify_handlers if @notify_listener
+      @notify_listener&.start
 
       @worker.start
     end

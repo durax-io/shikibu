@@ -31,6 +31,7 @@ module Shikibu
         @running = false
         @listen_thread = nil
         @mutex = Mutex.new
+        @pending_commands = [] # [:listen | :unlisten, channel] for the listen thread
         @reconnect_count = 0
         @executor = Concurrent::ThreadPoolExecutor.new(
           min_threads: 1,
@@ -73,7 +74,14 @@ module Shikibu
           @callbacks[channel] ||= []
           @callbacks[channel] << callback
 
-          listen_to_channel(channel) if connected?
+          # While the listen thread runs it owns the connection: it runs the
+          # LISTEN before its next wait. Before start, connecting LISTENs on
+          # every registered channel.
+          if listen_thread_running?
+            @pending_commands << [:listen, channel]
+          elsif connected?
+            listen_to_channel(channel)
+          end
         end
       end
 
@@ -82,7 +90,11 @@ module Shikibu
       def unsubscribe(channel)
         @mutex.synchronize do
           @callbacks.delete(channel)
-          unlisten_from_channel(channel) if connected?
+          if listen_thread_running?
+            @pending_commands << [:unlisten, channel]
+          elsif connected?
+            unlisten_from_channel(channel)
+          end
         end
       end
 
@@ -99,7 +111,7 @@ module Shikibu
         @connection.setnonblocking(true)
 
         # Subscribe to all registered channels
-        @callbacks.each_key { |channel| listen_to_channel(channel) }
+        @mutex.synchronize { @callbacks.keys }.each { |channel| listen_to_channel(channel) }
 
         @reconnect_count = 0
         log_info('Connected to PostgreSQL')
@@ -164,12 +176,25 @@ module Shikibu
 
       def listen_for_notifications
         while @running && connected?
+          run_pending_commands
           # Wait for notifications with 1 second timeout
           # This allows checking @running flag periodically
           @connection.wait_for_notify(1) do |channel, _pid, payload|
             dispatch_notification(channel, payload)
           end
         end
+      end
+
+      # LISTEN/UNLISTEN requested by other threads (see #subscribe)
+      def run_pending_commands
+        commands = @mutex.synchronize { @pending_commands.slice!(0..) }
+        commands.each do |command, channel|
+          command == :listen ? listen_to_channel(channel) : unlisten_from_channel(channel)
+        end
+      end
+
+      def listen_thread_running?
+        !@listen_thread.nil? && @listen_thread.alive? && !Thread.current.equal?(@listen_thread)
       end
 
       def dispatch_notification(channel, payload)
