@@ -75,6 +75,17 @@ module Shikibu
         }
       end
 
+      # The message as a step records it: bytes in base64 (SEMANTICS §3).
+      def to_record
+        to_h.merge(MessageData.encode(@data))
+      end
+
+      # The message that a record of to_record holds.
+      def self.from_record(record)
+        new(id: record[:id], channel: record[:channel], data: MessageData.decode(record),
+            metadata: record[:metadata], published_at: record[:published_at])
+      end
+
       CLOUDEVENT_ATTRIBUTES = %i[specversion id source type time datacontenttype dataschema subject].freeze
       # What else the metadata of an event that an earlier version stored had.
       SHIKIBU_EVENT_METADATA = %i[data data_base64 source_service published_at].freeze
@@ -359,9 +370,9 @@ module Shikibu
       message = Shikibu.deterministic_step(ctx, "try_receive:#{channel}") do
         enforce_direct_privacy(ctx, channel) unless mode_str == ChannelMode::DIRECT
         enforce_channel_capability(ctx, 'channel_sub', channel, capability_token)
-        take_pending_message(ctx, [[actual_channel, subscribed_mode(ctx, actual_channel, mode_str)]])&.to_h
+        take_pending_message(ctx, [[actual_channel, subscribed_mode(ctx, actual_channel, mode_str)]])&.to_record
       end
-      message && Message.new(**message.slice(:id, :channel, :data, :metadata, :published_at))
+      message && Message.from_record(message)
     end
 
     # List active subscriptions for an instance
@@ -511,15 +522,19 @@ module Shikibu
         )
       end
 
+      # The message that a receive record holds. The record is Shikibu's, or
+      # that of the runtime that delivered the message: Edda names the id
+      # id, and Romancy names the channel channel_name and the time
+      # created_at. Bytes are in base64 (data_type binary).
       def build_message_from_cached(cached)
         # The cached structure is { event_type: ..., data: { message_id:, channel:, data:, metadata: } }
         msg_data = cached[:data] || {}
         Message.new(
-          id: msg_data[:message_id] || SecureRandom.uuid,
-          channel: msg_data[:channel] || 'unknown',
-          data: msg_data[:data],
+          id: msg_data[:message_id] || msg_data[:id] || SecureRandom.uuid,
+          channel: msg_data[:channel] || msg_data[:channel_name] || 'unknown',
+          data: MessageData.decode(msg_data),
           metadata: msg_data[:metadata] || {},
-          published_at: msg_data[:published_at]
+          published_at: msg_data[:published_at] || msg_data[:created_at]
         )
       end
 
@@ -549,22 +564,19 @@ module Shikibu
       end
 
       def record_message_received(ctx, activity_id, channel, message)
+        record = { channel: channel, message_id: message.id, metadata: message.metadata }
+                 .merge(MessageData.encode(message.data))
         ctx.storage.append_history(
           lock_id: ctx.lock_id,
           instance_id: ctx.instance_id,
           activity_id: activity_id,
           event_type: EventType::CHANNEL_MESSAGE_RECEIVED,
-          event_data: {
-            channel: channel,
-            message_id: message.id,
-            data: message.data,
-            metadata: message.metadata
-          }
+          event_data: record
         )
 
         ctx.cache_result(activity_id, {
                            event_type: EventType::CHANNEL_MESSAGE_RECEIVED,
-                           data: message.to_h
+                           data: record
                          })
       end
     end

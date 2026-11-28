@@ -215,7 +215,7 @@ end
 
 ## Message Format
 
-Messages can be any JSON-serializable data:
+Messages can be any JSON-serializable data, or bytes:
 
 ```ruby
 # Hash
@@ -241,7 +241,12 @@ publish('complex', {
     timestamp: Time.now.iso8601
   }
 })
+
+# Bytes: a String in the binary encoding
+publish('thumbnails', File.binread('thumb.png'))
 ```
+
+A String in the binary encoding (`ASCII-8BIT`, such as what `File.binread` or `String#b` returns) is published as bytes, not as JSON. A receive gets them as a String in the binary encoding, a workflow of Edda as `bytes`, and one of Romancy as a `[]byte`. Any other String is published as JSON text. The history records bytes in base64, and the replay returns the same bytes.
 
 ## Timeout Handling
 
@@ -298,7 +303,7 @@ A direct channel of another instance (`orders:{other_instance_id}`) is private: 
 
 ### Cursor Reads
 
-`Shikibu::Tasks.read_channel_since(ctx, channel, message_id)` returns the messages after the cursor message and raises `Shikibu::CursorNotFoundError` when that message is not on the channel. `Shikibu::Tasks.read_channel_after(ctx, channel, after_id)` reads after a numeric message id (an Integer; `0` reads from the start) and keeps working after the cursor message is deleted. Returned messages carry `id` and `message_id`.
+`Shikibu::Tasks.read_channel_since(ctx, channel, message_id)` returns the messages after the cursor message and raises `Shikibu::CursorNotFoundError` when that message is not on the channel. `Shikibu::Tasks.read_channel_after(ctx, channel, after_id)` reads after a numeric message id (an Integer; `0` reads from the start) and keeps working after the cursor message is deleted. Returned messages carry `id` and `message_id`. A message of bytes has them in `data_binary`, a String in the binary encoding.
 
 ```ruby
 messages = Shikibu::Tasks.read_channel_after(ctx, 'orders', 0)

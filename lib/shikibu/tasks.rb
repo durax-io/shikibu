@@ -89,11 +89,12 @@ module Shikibu
     # capability token, as receive does; another instance's direct channel
     # is refused whatever the seal.
     def read_channel_since(ctx, channel, message_id = nil, capability_token: nil)
-      Shikibu.deterministic_step(ctx, "read_channel_since:#{channel}") do
+      rows = Shikibu.deterministic_step(ctx, "read_channel_since:#{channel}") do
         Channels.enforce_direct_privacy(ctx, channel)
         Channels.enforce_channel_capability(ctx, 'channel_sub', channel, capability_token)
-        ctx.storage.channel_messages_since(channel, message_id)
+        MessageData.encode_rows(ctx.storage.channel_messages_since(channel, message_id))
       end
+      MessageData.decode_rows(rows)
     end
 
     # Return messages on channel whose numeric :id is above after_id (0 reads
@@ -101,15 +102,16 @@ module Shikibu
     # keeps working after that message is deleted. Sealing and recording as
     # read_channel_since.
     def read_channel_after(ctx, channel, after_id, capability_token: nil)
-      Shikibu.deterministic_step(ctx, "read_channel_after:#{channel}") do
+      rows = Shikibu.deterministic_step(ctx, "read_channel_after:#{channel}") do
         unless after_id.is_a?(Integer)
           raise InvalidArgumentError, "after_id must be an Integer, got #{after_id.inspect}"
         end
 
         Channels.enforce_direct_privacy(ctx, channel)
         Channels.enforce_channel_capability(ctx, 'channel_sub', channel, capability_token)
-        ctx.storage.channel_messages_after(channel, after_id)
+        MessageData.encode_rows(ctx.storage.channel_messages_after(channel, after_id))
       end
+      MessageData.decode_rows(rows)
     end
 
     # Block until the task reaches a terminal state (done or failed).

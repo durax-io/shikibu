@@ -86,13 +86,13 @@ module Shikibu
       end
 
       # The history entry of a delivery. The worker delivers to the instances
-      # of every runtime, and the entry says that its data is JSON: Edda reads
-      # an entry without data_type as one that a version recording only
-      # objects wrote, and replays other data as an empty object.
+      # of every runtime, and the entry says what its data is: bytes, in
+      # base64, or JSON (Edda reads an entry without data_type as one that a
+      # version recording only objects wrote, and replays other data as an
+      # empty object).
       def received_record(channel, message)
-        record = { channel: channel, message_id: message[:message_id], data: message[:data],
-                   metadata: message[:metadata], published_at: Time.now.utc.iso8601 }
-        message[:data_type] == DataType::BINARY ? record : record.merge(data_type: DataType::JSON)
+        { channel: channel, message_id: message[:message_id], metadata: message[:metadata],
+          published_at: Time.now.utc.iso8601 }.merge(MessageData.encode(message[:data]))
       end
 
       # A receive consumed a message on channel: clear the subscription's
@@ -149,8 +149,9 @@ module Shikibu
       def deserialize_channel_message(row)
         return nil unless row
 
+        # Bytes are a String in the binary encoding (SEMANTICS §3)
         data = if row[:data_type] == DataType::BINARY
-                 row[:data_binary]
+                 row[:data_binary].to_s.b
                else
                  parse_json(row[:data])
                end
@@ -167,8 +168,12 @@ module Shikibu
         }
       end
 
+      # Data that is bytes (a String in the binary encoding) is stored as a
+      # binary message, which every runtime receives as bytes (SEMANTICS §3);
+      # other data as JSON.
       def publish_message(channel:, data:, metadata: nil, data_type: DataType::JSON)
         message_id = SecureRandom.uuid
+        data_type = DataType::BINARY if MessageData.bytes?(data)
 
         if data_type == DataType::BINARY
           @db[:channel_messages].insert(

@@ -74,7 +74,7 @@ end
 
 ## CloudEvents Format
 
-The middleware reads both content modes of the CloudEvents HTTP binding. A request with `Content-Type: application/cloudevents+json` is in structured mode: the body is the event. A request with a `ce-specversion` header is in binary mode: the attributes are its `ce-*` headers, the body is the data (JSON), and the `Content-Type` is the event's `datacontenttype`. The body of any other request is read as a structured event. The batched mode (`application/cloudevents-batch+json`) is not supported.
+The middleware reads both content modes of the CloudEvents HTTP binding. A request with `Content-Type: application/cloudevents+json` is in structured mode: the body is the event. A request with a `ce-specversion` header is in binary mode: the attributes are its `ce-*` headers, the body is the data, and the `Content-Type` is the event's `datacontenttype`. The body of any other request is read as a structured event. The batched mode (`application/cloudevents-batch+json`) is not supported.
 
 ```http
 POST /events HTTP/1.1
@@ -113,6 +113,25 @@ An event without one of them is answered with HTTP 400 (not retryable), and noth
 | `data` | Event payload |
 | `datacontenttype` | Content type of data |
 | `subject` | Event subject |
+
+### The Event's Data
+
+The middleware reads the event's data by its `datacontenttype` (without parameters), the same way in both content modes:
+
+| `datacontenttype` | The data is |
+|-------------------|-------------|
+| JSON (`*/json`, `*/*+json`) | its JSON value |
+| `text/*` | its text (a UTF-8 String) if it is UTF-8, otherwise its bytes |
+| anything else | its bytes, a String in the binary encoding (`ASCII-8BIT`) |
+| none, structured mode | the JSON value of `data`, or the bytes of `data_base64` |
+| none, binary mode | the body's JSON value if it is JSON, otherwise its bytes |
+
+- In structured mode, `data_base64` is decoded and then read by the type: with `application/json`, it is a JSON value.
+- With a type that is not JSON, the `data` member is the text of the data and must be a string. With `application/xml`, `"data": "<a/>"` is the bytes `<a/>`.
+- Empty data, an empty body or an empty `data_base64` is no data (`nil`).
+- Data that its type says is JSON but is not JSON, a `data` member that is not a string with a type that is not JSON, and a `data_base64` that is not base64 are answered with HTTP 400 (not retryable), and nothing is stored.
+
+Bytes are stored as bytes (a binary message), which a workflow of Edda receives as `bytes` and one of Romancy as a `[]byte`.
 
 ## Event Handling
 
@@ -164,7 +183,7 @@ The attribute is not stored with the event.
 
 ### How the Event Is Stored
 
-The endpoint stores the event as one message on its channel, in the form that the endpoints of Edda and Romancy store too, so a workflow of any of them receives it. The message's data is the event's data. Its metadata holds the event's attributes under `ce_` keys: `ce_specversion`, `ce_id`, `ce_source` and `ce_type`, those of `ce_time`, `ce_datacontenttype`, `ce_dataschema` and `ce_subject` that the event has, and `ce_extensions`, the extension attributes except `capabilitytoken`. `wait_event` returns the message, and its `cloudevent` reads the attributes (see [Event Attributes](../core-features/events/wait-event.md#event-attributes)).
+The endpoint stores the event as one message on its channel, in the form that the endpoints of Edda and Romancy store too, so a workflow of any of them receives it. The message's data is the event's data: JSON, or bytes (see [Message Format](../core-features/channels.md#message-format)). Its metadata holds the event's attributes under `ce_` keys: `ce_specversion`, `ce_id`, `ce_source` and `ce_type`, those of `ce_time`, `ce_datacontenttype`, `ce_dataschema` and `ce_subject` that the event has, and `ce_extensions`, the extension attributes except `capabilitytoken`. `wait_event` returns the message, and its `cloudevent` reads the attributes (see [Event Attributes](../core-features/events/wait-event.md#event-attributes)).
 
 ## Response Codes
 

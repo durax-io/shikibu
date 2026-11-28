@@ -266,7 +266,10 @@ class CrosstestWaitEvent < Shikibu::Workflow
   def execute(event_type:, timeout_seconds:)
     warn "[WaitEvent] Waiting for an event of type '#{event_type}' (instance: #{instance_id})"
     event = wait_event(event_type, timeout: timeout_seconds)
-    { received: true, data: event.data, cloudevent: event.cloudevent }
+    # Bytes print in base64 under data_base64, as the JSON format of
+    # CloudEvents has them
+    data = Shikibu::MessageData.bytes?(event.data) ? { data_base64: [event.data].pack('m0') } : { data: event.data }
+    { received: true, **data, cloudevent: event.cloudevent }
   rescue Shikibu::MessageTimeoutError
     { received: false, error: 'timeout' }
   end

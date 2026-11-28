@@ -130,6 +130,7 @@ end
 require_relative 'shikibu/notify/notify_base'
 require_relative 'shikibu/notify/wake_event'
 require_relative 'shikibu/locking'
+require_relative 'shikibu/message_data'
 require_relative 'shikibu/targeted_receive'
 require_relative 'shikibu/channels'
 require_relative 'shikibu/actors'

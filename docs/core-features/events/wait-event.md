@@ -130,7 +130,7 @@ end
 
 ### Event Attributes
 
-`wait_event` returns the event's message: `data` (or `event[:key]`) is the event's data. An event that a CloudEvents endpoint stored (Shikibu's `RackApp`, or the endpoint of Edda or Romancy on the same database) also has its attributes, which `cloudevent` returns:
+`wait_event` returns the event's message: `data` (or `event[:key]`) is the event's data, its JSON value, its text, or its bytes, a String in the binary encoding (see [The Event's Data](../../integrations/rack.md#the-events-data)). An event that a CloudEvents endpoint stored (Shikibu's `RackApp`, or the endpoint of Edda or Romancy on the same database) also has its attributes, which `cloudevent` returns:
 
 ```ruby
 event = wait_event('payment.confirmed')

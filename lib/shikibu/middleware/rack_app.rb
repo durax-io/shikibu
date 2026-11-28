@@ -178,24 +178,97 @@ module Shikibu
         end
 
         if content_type.include?(CONTENT_TYPE_CLOUDEVENTS) || !request.get_header('HTTP_CE_SPECVERSION')
-          JSON.parse(body, symbolize_names: true)
+          structured_event(body)
         else
           binary_event(request, body)
         end
       end
 
+      # A structured event: the body is the event. Its data is the data
+      # member, or the bytes of data_base64, read by its datacontenttype.
+      def structured_event(body)
+        event = JSON.parse(body, symbolize_names: true)
+        return event unless event.is_a?(Hash)
+
+        media_type = media_type_of(event[:datacontenttype])
+        if event.key?(:data_base64)
+          event.merge(data: event_data(base64_data(event[:data_base64]), media_type, untyped: :bytes))
+        elsif event.key?(:data) && media_type && !json_media_type?(media_type)
+          # The data member of a type that is not JSON is the text of the data
+          unless event[:data].is_a?(String)
+            raise UnreadableEvent, "The data of an event of datacontenttype #{media_type} must be a string"
+          end
+
+          event.merge(data: event_data(event[:data].b, media_type, untyped: :bytes))
+        else
+          event
+        end
+      end
+
       # A binary-mode event: its attributes are the ce-* headers, its data
-      # the body (JSON), and its datacontenttype the Content-Type.
+      # the body, and its datacontenttype the Content-Type.
       def binary_event(request, body)
         event = request.env.each_with_object({}) do |(key, value), attributes|
           attributes[key.delete_prefix('HTTP_CE_').downcase.to_sym] = value if key.start_with?('HTTP_CE_')
         end
         event[:datacontenttype] ||= request.content_type if request.content_type
-        event.merge(data: body.empty? ? nil : JSON.parse(body, symbolize_names: true))
+        event.merge(data: event_data(body.b, media_type_of(event[:datacontenttype]), untyped: :json_if_it_parses))
       end
 
-      # The required attributes that an event lacks or leaves empty. The type
-      # names the channel; the id tells a retried event from a new one.
+      # An event's data as its channel message stores it (SEMANTICS §3c), by
+      # its datacontenttype, whichever content mode it came in: the JSON
+      # value of a JSON type (*/json, */*+json; data that is not JSON is
+      # refused), the text of a text/* type if it is UTF-8, and the bytes
+      # (a String in the binary encoding) of any other type. Untyped data is
+      # bytes, or its JSON value if it is JSON and untyped is
+      # :json_if_it_parses. Empty data is no data.
+      def event_data(bytes, media_type, untyped:)
+        return nil if bytes.empty?
+
+        if media_type.nil?
+          return bytes unless untyped == :json_if_it_parses
+
+          json_value(bytes) { bytes }
+        elsif json_media_type?(media_type)
+          json_value(bytes) { raise UnreadableEvent, "The data is not JSON, but its datacontenttype is #{media_type}" }
+        elsif media_type.start_with?('text/')
+          text = bytes.dup.force_encoding(Encoding::UTF_8)
+          text.valid_encoding? ? text : bytes
+        else
+          bytes
+        end
+      end
+
+      # The JSON value of bytes, or what the block returns if they are not
+      # JSON.
+      def json_value(bytes)
+        text = bytes.dup.force_encoding(Encoding::UTF_8)
+        return yield unless text.valid_encoding?
+
+        JSON.parse(text, symbolize_names: true)
+      rescue JSON::ParserError
+        yield
+      end
+
+      def base64_data(encoded)
+        raise UnreadableEvent, 'data_base64 must be a string' unless encoded.is_a?(String)
+
+        encoded.unpack1('m0')
+      rescue ArgumentError
+        raise UnreadableEvent, 'data_base64 is not base64'
+      end
+
+      # A media type: a content type without its parameters, lowercased; nil
+      # for none.
+      def media_type_of(content_type)
+        media_type = content_type.to_s.split(';', 2).first.to_s.strip.downcase
+        media_type.empty? ? nil : media_type
+      end
+
+      def json_media_type?(media_type)
+        media_type.end_with?('/json', '+json')
+      end
+
       # The metadata of the channel message that stores an event: its
       # attributes under ce_ keys, the form that the endpoints of Edda and
       # Romancy store too (SEMANTICS §3c). The capability token is not kept.
@@ -208,6 +281,8 @@ module Shikibu
         metadata
       end
 
+      # The required attributes that an event lacks or leaves empty. The type
+      # names the channel; the id tells a retried event from a new one.
       def missing_attributes(event)
         return REQUIRED_ATTRIBUTES unless event.is_a?(Hash)
 
