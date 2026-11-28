@@ -162,18 +162,22 @@ If the destination channel (the event `type`, or `type:{instance_id}` for a targ
 
 The attribute is not stored with the event.
 
+### How the Event Is Stored
+
+The endpoint stores the event as one message on its channel, in the form that the endpoints of Edda and Romancy store too, so a workflow of any of them receives it. The message's data is the event's data. Its metadata holds the event's attributes under `ce_` keys: `ce_specversion`, `ce_id`, `ce_source` and `ce_type`, those of `ce_time`, `ce_datacontenttype`, `ce_dataschema` and `ce_subject` that the event has, and `ce_extensions`, the extension attributes except `capabilitytoken`. `wait_event` returns the message, and its `cloudevent` reads the attributes (see [Event Attributes](../core-features/events/wait-event.md#event-attributes)).
+
 ## Response Codes
 
 | Code | Meaning |
 |------|---------|
 | 202 | Event stored |
-| 400 | Invalid CloudEvents format, or no `type` (not retryable) |
+| 400 | Unreadable event, or a required attribute (`specversion`, `id`, `source`, `type`) missing (not retryable) |
 | 403 | Sealed channel and no valid `capabilitytoken` (not retryable) |
 | 500 | The event could not be stored (retryable) |
 
 The endpoint answers 202 once the event is stored: its channel message, and an instance of the workflow that handles its type. The first run of that workflow and the delivery to a targeted instance run before the answer, but their errors do not change it. A workflow that fails in its first run has still accepted the event, and its instance is `failed`. A delivery that fails leaves the message pending, and the worker delivers it. Both errors are written to stderr.
 
-Events are delivered at least once: a sender that retries after a 500 or a lost answer can store the same event twice. A workflow that must not handle an event twice deduplicates on an id it receives. A workflow that waits for the event finds the CloudEvent `id` in the message's `metadata`; a workflow that the event starts gets only its `data`, so the sender puts an id there.
+Events are delivered at least once: a sender that retries after a 500 or a lost answer can store the same event twice. A workflow that must not handle an event twice deduplicates on an id it receives. A workflow that waits for the event finds the CloudEvent `id` in `event.cloudevent[:id]` (see [Event Attributes](../core-features/events/wait-event.md#event-attributes)); a workflow that the event starts gets only its `data`, so the sender puts an id there.
 
 ## Paths
 

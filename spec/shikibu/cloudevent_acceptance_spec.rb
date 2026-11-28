@@ -145,7 +145,8 @@ RSpec.describe 'CloudEvents ingress acceptance' do
     expect(res.status).to eq(202)
     expect(statuses('ce.accepted_order')).to eq(['completed'])
     expect(stored_metadata('ce.accepted_order')).to include(
-      'id' => 'b1', 'subject' => 'orders', 'region' => 'eu', 'datacontenttype' => 'application/json'
+      'ce_id' => 'b1', 'ce_subject' => 'orders', 'ce_extensions' => { 'region' => 'eu' },
+      'ce_datacontenttype' => 'application/json'
     )
   end
 

@@ -30,6 +30,10 @@ module Shikibu
       CONTENT_TYPE_CLOUDEVENTS_BATCH = 'application/cloudevents-batch+json'
       # The attributes that every CloudEvent has (SEMANTICS §3c).
       REQUIRED_ATTRIBUTES = %i[specversion id source type].freeze
+      # The context attributes that the CloudEvents spec defines, which a
+      # stored event keeps under ce_{name} (SEMANTICS §3c); the others are its
+      # extensions.
+      CONTEXT_ATTRIBUTES = (REQUIRED_ATTRIBUTES + %i[time datacontenttype dataschema subject]).freeze
 
       # A request that holds no CloudEvent the endpoint can read.
       class UnreadableEvent < StandardError; end
@@ -86,7 +90,7 @@ module Shikibu
         Shikibu.app.send_event(
           event_type,
           event[:data],
-          metadata: event.except(:capabilitytoken),
+          metadata: cloudevent_metadata(event),
           target_instance_id: target_instance_id
         )
 
@@ -192,6 +196,18 @@ module Shikibu
 
       # The required attributes that an event lacks or leaves empty. The type
       # names the channel; the id tells a retried event from a new one.
+      # The metadata of the channel message that stores an event: its
+      # attributes under ce_ keys, the form that the endpoints of Edda and
+      # Romancy store too (SEMANTICS §3c). The capability token is not kept.
+      def cloudevent_metadata(event)
+        metadata = CONTEXT_ATTRIBUTES.each_with_object({}) do |name, attributes|
+          attributes[:"ce_#{name}"] = event[name] unless event[name].nil?
+        end
+        extensions = event.except(*CONTEXT_ATTRIBUTES, :data, :data_base64, :capabilitytoken)
+        metadata[:ce_extensions] = extensions unless extensions.empty?
+        metadata
+      end
+
       def missing_attributes(event)
         return REQUIRED_ATTRIBUTES unless event.is_a?(Hash)
 

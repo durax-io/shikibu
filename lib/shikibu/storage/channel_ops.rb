@@ -63,13 +63,7 @@ module Shikibu
               instance_id: instance_id,
               activity_id: sub[:activity_id],
               event_type: EventType::CHANNEL_MESSAGE_RECEIVED,
-              event_data: {
-                channel: channel,
-                message_id: message[:message_id],
-                data: message[:data],
-                metadata: message[:metadata],
-                published_at: Time.now.utc.iso8601
-              }
+              event_data: received_record(channel, message)
             )
             # The wait already has an outcome: leave the message unconsumed
             raise Sequel::Rollback unless recorded
@@ -89,6 +83,16 @@ module Shikibu
         ensure
           release_lock(instance_id, lock_id)
         end
+      end
+
+      # The history entry of a delivery. The worker delivers to the instances
+      # of every runtime, and the entry says that its data is JSON: Edda reads
+      # an entry without data_type as one that a version recording only
+      # objects wrote, and replays other data as an empty object.
+      def received_record(channel, message)
+        record = { channel: channel, message_id: message[:message_id], data: message[:data],
+                   metadata: message[:metadata], published_at: Time.now.utc.iso8601 }
+        message[:data_type] == DataType::BINARY ? record : record.merge(data_type: DataType::JSON)
       end
 
       # A receive consumed a message on channel: clear the subscription's
@@ -156,6 +160,7 @@ module Shikibu
           id: row[:id],
           message_id: row[:message_id],
           channel: row[:channel],
+          data_type: row[:data_type],
           data: data,
           metadata: metadata,
           published_at: row[:published_at]
@@ -179,7 +184,8 @@ module Shikibu
             channel: channel,
             message_id: message_id,
             data_type: data_type,
-            data: serialize_json(data),
+            # No data is JSON null: a JSON message always has its data.
+            data: JSON.generate(data),
             metadata: metadata ? serialize_json(metadata) : nil,
             published_at: current_timestamp
           )

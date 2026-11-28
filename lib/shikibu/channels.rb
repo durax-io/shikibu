@@ -50,6 +50,21 @@ module Shikibu
         @data[key]
       end
 
+      # The CloudEvents attributes of an event that a CloudEvents endpoint
+      # stored (SEMANTICS §3c): :specversion, :id, :source and :type, those of
+      # :time, :datacontenttype, :dataschema and :subject that the event has,
+      # and :extensions. nil for a message without them, such as one published
+      # from workflow code. Earlier versions of Shikibu stored the attributes
+      # under their own names, and such messages read too.
+      def cloudevent
+        if @metadata.key?(:ce_type)
+          attributes_from(->(name) { @metadata[:"ce_#{name}"] }, @metadata[:ce_extensions] || {})
+        elsif @metadata[:specversion].is_a?(String) && @metadata[:type].is_a?(String)
+          attributes_from(->(name) { @metadata[name] },
+                          @metadata.except(*CLOUDEVENT_ATTRIBUTES, *SHIKIBU_EVENT_METADATA))
+        end
+      end
+
       def to_h
         {
           id: @id,
@@ -58,6 +73,20 @@ module Shikibu
           metadata: @metadata,
           published_at: @published_at
         }
+      end
+
+      CLOUDEVENT_ATTRIBUTES = %i[specversion id source type time datacontenttype dataschema subject].freeze
+      # What else the metadata of an event that an earlier version stored had.
+      SHIKIBU_EVENT_METADATA = %i[data data_base64 source_service published_at].freeze
+
+      private
+
+      def attributes_from(read, extensions)
+        attributes = CLOUDEVENT_ATTRIBUTES.each_with_object({}) do |name, found|
+          value = read.call(name)
+          found[name] = value unless value.nil?
+        end
+        attributes.merge(extensions: extensions)
       end
     end
 

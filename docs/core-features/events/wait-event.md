@@ -128,6 +128,19 @@ def execute(order_id:)
 end
 ```
 
+### Event Attributes
+
+`wait_event` returns the event's message: `data` (or `event[:key]`) is the event's data. An event that a CloudEvents endpoint stored (Shikibu's `RackApp`, or the endpoint of Edda or Romancy on the same database) also has its attributes, which `cloudevent` returns:
+
+```ruby
+event = wait_event('payment.confirmed')
+event.cloudevent[:id]          # => "evt-123"
+event.cloudevent[:source]      # => "payment-service"
+event.cloudevent[:extensions]  # => { region: "eu" }
+```
+
+The hash holds `:specversion`, `:id`, `:source` and `:type`, those of `:time`, `:datacontenttype`, `:dataschema` and `:subject` that the event has, and `:extensions`. An event sent with `send_event`, like a message published from workflow code, has none: `cloudevent` is `nil`. The message's `metadata` holds the attributes under `ce_` keys (`:ce_id`, `:ce_type`, ...), the form that the three runtimes store.
+
 ### Sending Events
 
 From outside the workflow:
