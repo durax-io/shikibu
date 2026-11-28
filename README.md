@@ -413,7 +413,7 @@ Workflows double as actors of a kernel shared with Romancy and Edda (same schema
 - **`Shikibu::Tasks`**: `post_task`, `claim_task`, `complete_task`, `fail_task`, `list_tasks`, `wait_task`, `wait_any_task`, `read_channel_since`, `read_channel_after`
 - **`Shikibu::FS`** (inside activities only): `read`, `write`, `list`, `delete`
 - **`Shikibu::Blobs`**: `store_payload`, `load_payload`, `stat_payload`
-- **`Shikibu::Supervisor`** (`require 'shikibu/supervisor'`): `define`, `ChildSpec`, strategies `ONE_FOR_ONE` / `ONE_FOR_ALL` / `REST_FOR_ONE`, restart modes `PERMANENT` / `TRANSIENT` / `TEMPORARY`
+- **`Shikibu::Supervisor`** (`require 'shikibu/supervisor'`): `define`, `ChildSpec`, strategies `ONE_FOR_ONE` / `ONE_FOR_ALL` / `REST_FOR_ONE`, restart modes `PERMANENT` / `TRANSIENT` / `TEMPORARY`. A child written for Romancy or Edda sets `framework: 'go'` or `framework: 'python'` on its `ChildSpec`: each runtime runs only the instances of its own framework. Without `input:`, a Go child gets `null` and a Ruby or Python child `{}`
 
 ```ruby
 require 'shikibu/supervisor'
@@ -440,7 +440,10 @@ PipelineSup = Shikibu::Supervisor.define(
   within_seconds: 60,
   children: [
     Shikibu::Supervisor::ChildSpec.new(name: 'ingest', workflow: 'ingest',
-                                       restart: Shikibu::Supervisor::PERMANENT)
+                                       restart: Shikibu::Supervisor::PERMANENT),
+    # A workflow that Edda runs
+    Shikibu::Supervisor::ChildSpec.new(name: 'summarizer', workflow: 'summarize', framework: 'python',
+                                       input: { doc: 'report.md' }, restart: Shikibu::Supervisor::TRANSIENT)
   ]
 )
 # PipelineSup.start(app)

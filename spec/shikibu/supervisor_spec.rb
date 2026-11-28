@@ -133,4 +133,46 @@ RSpec.describe 'Supervisor' do
     expect(inst).not_to be_nil, 'supervisor did not complete'
     expect(find_child(app, 'a', 2)).to be_nil
   end
+
+  it 'spawns a child of another runtime with its framework, an empty hash and its empty input' do
+    sup = Shikibu::Supervisor.define(
+      'sup-fw',
+      poll_seconds: 3600,
+      children: [
+        # A Go workflow with the name of a registered Ruby one
+        Shikibu::Supervisor::ChildSpec.new(name: 'go', workflow: 'sup_child_quick', framework: 'go',
+                                           restart: Shikibu::Supervisor::TEMPORARY),
+        Shikibu::Supervisor::ChildSpec.new(name: 'py', workflow: 'sup_py_only_wf', framework: 'python',
+                                           input: { n: 1 }, restart: Shikibu::Supervisor::TEMPORARY),
+        Shikibu::Supervisor::ChildSpec.new(name: 'rb', workflow: 'sup_child_quick',
+                                           restart: Shikibu::Supervisor::TEMPORARY)
+      ]
+    )
+    app.register(sup)
+    sup_id = sup.start(app)
+
+    # The Ruby child runs here; the others are left to their runtimes
+    expect(wait_instance_status(app, "#{sup_id}:rb:g1", 'completed')).not_to be_nil
+    rows = app.storage.db[:workflow_instances].where(Sequel.like(:instance_id, "#{sup_id}:%")).all
+              .to_h { |r| [r[:instance_id].delete_prefix("#{sup_id}:"), r] }
+    expect(rows['go:g1']).to include(framework: 'go', source_hash: '', input_data: 'null',
+                                     status: 'running', locked_by: nil)
+    expect(rows['py:g1']).to include(framework: 'python', source_hash: '', status: 'running', locked_by: nil)
+    expect(JSON.parse(rows['py:g1'][:input_data])).to eq('n' => 1)
+    expect(rows['rb:g1']).to include(framework: 'ruby', source_hash: SupChildQuick.source_hash, input_data: '{}')
+    %w[sup_child_quick sup_py_only_wf].each do |wf|
+      expect(app.storage.get_workflow_definition(workflow_name: wf, source_hash: '')).not_to be_nil
+    end
+    expect(app.storage.claim_resumable_workflows(worker_id: 'probe#1',
+                                                 workflow_names: %w[sup_child_quick sup_py_only_wf])).to eq([])
+  end
+
+  it 'gives a Ruby child registered only in another process the hash of its recorded definition' do
+    app.storage.save_workflow_definition(workflow_name: 'sup_remote_rb', source_hash: 'remote-hash',
+                                         source_code: '# defined by another worker')
+    expect(Shikibu::Supervisor.child_source_hash(app.storage, 'sup_remote_rb', 'ruby')).to eq('remote-hash')
+    # No definition anywhere: refuse to spawn a row no worker runs
+    expect { Shikibu::Supervisor.child_source_hash(app.storage, 'sup_never_defined', 'ruby') }
+      .to raise_error(Shikibu::WorkflowNotRegisteredError)
+  end
 end

@@ -17,6 +17,11 @@ module Shikibu
   #   that ended on its own meanwhile is judged by its actual status, and
   #   one that is already winding down (compensating) is left for the next sync
   # - History stays bounded because each iteration ends in recur
+  # - A child may be a workflow of another runtime (Romancy: framework 'go',
+  #   Edda: framework 'python'). Each runtime runs only the instances of its
+  #   own framework, so the child row carries the child's framework and an
+  #   empty source hash: this process cannot know the other runtime's hash,
+  #   and an empty one matches any version of it
   #
   # Usage:
   #
@@ -29,6 +34,10 @@ module Shikibu
   #       Shikibu::Supervisor::ChildSpec.new(
   #         name: "worker", workflow: "my_worker",
   #         input: { x: 1 }, restart: Shikibu::Supervisor::TRANSIENT
+  #       ),
+  #       # A workflow that Edda runs
+  #       Shikibu::Supervisor::ChildSpec.new(
+  #         name: "summarizer", workflow: "summarize", framework: "python"
   #       ),
   #     ]
   #   )
@@ -43,8 +52,11 @@ module Shikibu
     ONE_FOR_ALL = 1   # restart all non-terminal children
     REST_FOR_ONE = 2  # restart the dead child and all started after it
 
-    ChildSpec = Struct.new(:name, :workflow, :input, :restart, keyword_init: true) do
-      def initialize(name:, workflow:, input: {}, restart: TRANSIENT)
+    # framework names the runtime that runs the child's workflow: 'ruby'
+    # (Shikibu, the default), 'go' (Romancy) or 'python' (Edda). Without an
+    # input, a Go child gets null and a Ruby or Python child an empty hash.
+    ChildSpec = Struct.new(:name, :workflow, :input, :restart, :framework, keyword_init: true) do
+      def initialize(name:, workflow:, input: nil, restart: TRANSIENT, framework: FRAMEWORK)
         super
       end
     end
@@ -182,25 +194,56 @@ module Shikibu
     end
 
     def self.spawn_child(storage, child, parent_instance_id: nil)
-      child_class = Shikibu.workflow_registry[child['spec']['workflow']]
-      # The instance row references its workflow definition; an unknown
-      # class has none to reference.
-      raise WorkflowNotRegisteredError, child['spec']['workflow'] unless child_class
-
-      storage.save_workflow_definition(
-        workflow_name: child['spec']['workflow'],
-        source_hash: child_class.source_hash,
-        source_code: child_class.source_code
-      )
+      spec = child['spec']
+      # A state recorded before ChildSpec#framework existed has none
+      framework = spec['framework'] || FRAMEWORK
       storage.create_instance(
         instance_id: child['instance_id'],
-        workflow_name: child['spec']['workflow'],
-        source_hash: child_class.source_hash,
+        workflow_name: spec['workflow'],
+        source_hash: child_source_hash(storage, spec['workflow'], framework),
         owner_service: 'supervisor',
-        input_data: child['spec']['input'],
+        input_data: child_input(spec, framework),
         status: 'running',
-        parent_instance_id: parent_instance_id
+        parent_instance_id: parent_instance_id,
+        framework: framework
       )
+    end
+
+    # The source hash for a spawned child's row. The row references its
+    # workflow definition, so the definition row must exist.
+    def self.child_source_hash(storage, workflow_name, framework)
+      unless framework == FRAMEWORK
+        # Another runtime runs the child: its hash is unknown here, and an
+        # empty one matches any version that runtime registers.
+        storage.save_workflow_definition(workflow_name: workflow_name, source_hash: '', source_code: '')
+        return ''
+      end
+
+      child_class = Shikibu.workflow_registry[workflow_name]
+      if child_class
+        storage.save_workflow_definition(
+          workflow_name: workflow_name,
+          source_hash: child_class.source_hash,
+          source_code: child_class.source_code
+        )
+        return child_class.source_hash
+      end
+
+      # Not registered in this process (another Shikibu worker runs it): use
+      # its recorded definition. None means no worker ever registered it.
+      definition = storage.get_current_workflow_definition(workflow_name: workflow_name)
+      raise WorkflowNotRegisteredError, workflow_name unless definition
+
+      definition[:source_hash]
+    end
+
+    # The child's input, or its runtime's empty input when it has none: nil
+    # (JSON null, the zero value of the input type) for Go, {} for Ruby and
+    # Python, which take the input as keyword arguments.
+    def self.child_input(spec, framework)
+      return spec['input'] unless spec['input'].nil?
+
+      framework == 'go' ? nil : {}
     end
 
     # One authoritative pass over the children, designed to run inside a
@@ -257,7 +300,8 @@ module Shikibu
         'children' => children.map do |c|
           {
             'spec' => { 'name' => c.name, 'workflow' => c.workflow,
-                        'input' => c.input, 'restart' => c.restart },
+                        'input' => c.input, 'restart' => c.restart,
+                        'framework' => c.framework },
             'instance_id' => '', 'generation' => 0
           }
         end,

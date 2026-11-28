@@ -133,10 +133,21 @@ module Shikibu
           .first
       end
 
+      # The most recently recorded definition of a workflow
+      def get_current_workflow_definition(workflow_name:)
+        @db[:workflow_definitions]
+          .where(workflow_name: workflow_name)
+          .order(Sequel.desc(:created_at))
+          .first
+      end
+
       # ============================================
       # Workflow Instances
       # ============================================
 
+      # framework names the runtime that runs the instance: 'ruby' (Shikibu),
+      # 'go' (Romancy) or 'python' (Edda). Each runtime runs only the
+      # instances of its own framework.
       def create_instance(
         instance_id:,
         workflow_name:,
@@ -146,7 +157,8 @@ module Shikibu
         status: Status::RUNNING,
         continued_from: nil,
         sandboxed: false,
-        parent_instance_id: nil
+        parent_instance_id: nil,
+        framework: FRAMEWORK
       )
         unless sandboxed
           [parent_instance_id, continued_from].compact.uniq.each do |parent_id|
@@ -165,9 +177,10 @@ module Shikibu
           workflow_name: workflow_name,
           source_hash: source_hash,
           owner_service: owner_service,
-          framework: FRAMEWORK,
+          framework: framework,
           status: status,
-          input_data: serialize_json(input_data),
+          # The column is NOT NULL: no input is JSON null (a Go child's zero value)
+          input_data: JSON.generate(input_data),
           continued_from: continued_from,
           sandboxed: sandboxed ? 1 : 0,
           started_at: current_timestamp,
