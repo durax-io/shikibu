@@ -25,9 +25,14 @@ Shikibu.configure do |config|
   config.service_name = 'my-service'
 end
 
-# Mount the middleware
-run Shikibu::Middleware::RackApp.new(Shikibu.app)
+# The workflows that events start (event handlers)
+Shikibu.app.register OrderCreated
+
+# POST /events (or /shikibu/events) takes CloudEvents
+run Shikibu::Middleware::RackApp.new
 ```
+
+`RackApp.new` takes no Shikibu app: it uses `Shikibu.app`. Its only argument is the Rack app that gets the requests it does not answer (see [Paths](#paths)).
 
 ### With Sinatra
 
@@ -40,8 +45,8 @@ Shikibu.configure do |config|
   config.service_name = 'sinatra-app'
 end
 
-# Mount at /cloudevents
-use Shikibu::Middleware::RackApp, Shikibu.app, path: '/cloudevents'
+# Answers POST /events and the health checks, passes the other requests on
+use Shikibu::Middleware::RackApp
 
 get '/' do
   'Hello World'
@@ -60,7 +65,8 @@ Shikibu.configure do |config|
 end
 
 Hanami.app.routes do
-  mount Shikibu::Middleware::RackApp.new(Shikibu.app), at: '/cloudevents'
+  # POST /shikibu/events
+  mount Shikibu::Middleware::RackApp.new, at: '/shikibu'
 
   root to: 'home#index'
 end
@@ -68,10 +74,10 @@ end
 
 ## CloudEvents Format
 
-The middleware accepts CloudEvents in structured content mode:
+The middleware accepts CloudEvents in structured content mode, and in binary mode (the attributes in `ce-*` headers, the data in the body):
 
 ```http
-POST /cloudevents HTTP/1.1
+POST /events HTTP/1.1
 Host: example.com
 Content-Type: application/cloudevents+json
 
@@ -117,7 +123,7 @@ Events wake workflows waiting with `wait_event`:
 payment = wait_event('payment.confirmed', timeout: 3600)
 
 # HTTP request sends the event
-# POST /cloudevents
+# POST /events
 # {"type": "payment.confirmed", "data": {"amount": 99.99}}
 
 # Workflow resumes with the event data
@@ -166,13 +172,23 @@ The endpoint answers 202 once the event is stored: its channel message, and an i
 
 Events are delivered at least once: a sender that retries after a 500 or a lost answer can store the same event twice. A workflow that must not handle an event twice deduplicates on an id it receives. A workflow that waits for the event finds the CloudEvent `id` in the message's `metadata`; a workflow that the event starts gets only its `data`, so the sender puts an id there.
 
-## Path Configuration
+## Paths
 
-Mount at a custom path:
+The middleware answers these paths below the point where it is mounted, and passes every other request to the next Rack app (404 when there is none):
+
+| Path | |
+|------|--|
+| `POST /events`, `POST /shikibu/events` | CloudEvents |
+| `GET /health`, `/health/live`, `/health/ready` (also under `/shikibu/`) | Health checks |
+| `/shikibu/workflows/{id}/status`, `/result`, `POST .../cancel` | Workflow status, result and cancellation |
+
+It has no path option. To put the endpoint under a prefix, mount it there:
 
 ```ruby
-# Mount at /webhooks/cloudevents
-app = Shikibu::Middleware::RackApp.new(Shikibu.app, path: '/webhooks/cloudevents')
+# POST /webhooks/events
+map '/webhooks' do
+  run Shikibu::Middleware::RackApp.new
+end
 ```
 
 ## Combining with Other Middleware
@@ -189,9 +205,9 @@ end
 # Logging
 use Rack::Logger
 
-# CloudEvents endpoint
+# CloudEvents endpoint: POST /cloudevents/events
 map '/cloudevents' do
-  run Shikibu::Middleware::RackApp.new(Shikibu.app)
+  run Shikibu::Middleware::RackApp.new
 end
 
 # Main application
@@ -229,7 +245,7 @@ end
 
 # Stack the middleware
 use AuthMiddleware
-use Shikibu::Middleware::RackApp, Shikibu.app
+run Shikibu::Middleware::RackApp.new
 ```
 
 ## Sending Events from External Systems
@@ -237,7 +253,7 @@ use Shikibu::Middleware::RackApp, Shikibu.app
 ### cURL
 
 ```bash
-curl -X POST http://localhost:9292/cloudevents \
+curl -X POST http://localhost:9292/events \
   -H "Content-Type: application/cloudevents+json" \
   -d '{
     "specversion": "1.0",
@@ -256,7 +272,7 @@ curl -X POST http://localhost:9292/cloudevents \
 require 'http'
 require 'json'
 
-HTTP.post('http://localhost:9292/cloudevents',
+HTTP.post('http://localhost:9292/events',
   headers: { 'Content-Type' => 'application/cloudevents+json' },
   body: {
     specversion: '1.0',
@@ -274,7 +290,7 @@ HTTP.post('http://localhost:9292/cloudevents',
 import requests
 import uuid
 
-requests.post('http://localhost:9292/cloudevents',
+requests.post('http://localhost:9292/events',
     headers={'Content-Type': 'application/cloudevents+json'},
     json={
         'specversion': '1.0',
@@ -335,5 +351,5 @@ class LoggingMiddleware
 end
 
 use LoggingMiddleware, Logger.new(STDOUT)
-use Shikibu::Middleware::RackApp, Shikibu.app
+run Shikibu::Middleware::RackApp.new
 ```

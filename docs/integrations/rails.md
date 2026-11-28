@@ -156,42 +156,47 @@ Mount the Rack middleware to receive CloudEvents:
 ```ruby
 # config/routes.rb
 Rails.application.routes.draw do
-  # Mount Shikibu CloudEvents endpoint
-  mount Shikibu::Middleware::RackApp.new(Shikibu.app) => '/cloudevents'
+  # POST /shikibu/events
+  mount Shikibu::Middleware::RackApp.new => '/shikibu'
 end
 ```
 
+`RackApp.new` uses `Shikibu.app`; it takes no Shikibu app. Below the mount point it answers `POST /events` (CloudEvents), the health checks and the workflow routes ([Rack: Paths](rack.md#paths)).
+
 ### Event Handler Workflow
 
+An event handler is a workflow named after the event type it handles. Each event of that type starts an instance, and the event's data gives the keyword arguments:
+
 ```ruby
-class PaymentEventHandler < Shikibu::Workflow
-  workflow_name 'payment_event_handler'
-  event_handler true  # Mark as event handler
+class PaymentCompleted < Shikibu::Workflow
+  workflow_name 'payment.completed'  # The event type it handles
+  event_handler true
 
-  def execute(event_type:, event_data:)
-    case event_type
-    when 'payment.completed'
-      handle_payment_completed(event_data)
-    when 'payment.failed'
-      handle_payment_failed(event_data)
-    end
-  end
-
-  private
-
-  def handle_payment_completed(data)
+  def execute(order_id:)
     activity :update_order do
-      order = Order.find(data['order_id'])
-      order.update!(status: 'paid')
+      Order.find(order_id).update!(status: 'paid')
     end
   end
+end
 
-  def handle_payment_failed(data)
+class PaymentFailed < Shikibu::Workflow
+  workflow_name 'payment.failed'
+  event_handler true
+
+  def execute(order_id:)
     activity :cancel_order do
-      order = Order.find(data['order_id'])
-      order.update!(status: 'payment_failed')
+      Order.find(order_id).update!(status: 'payment_failed')
     end
   end
+end
+```
+
+Register them in the web process, where the middleware starts them, for example at the end of the initializer:
+
+```ruby
+Rails.application.config.after_initialize do
+  Shikibu.app.register PaymentCompleted
+  Shikibu.app.register PaymentFailed
 end
 ```
 
