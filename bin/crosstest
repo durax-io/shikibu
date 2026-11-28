@@ -14,6 +14,13 @@
 #   # Send-to mode (direct messaging)
 #   ruby bin/crosstest --db=/tmp/cross_test.db --mode=send-to --channel=test \
 #     --target-instance=<INSTANCE_ID> --message="Direct message"
+#
+#   # Supervisor mode (supervise one child that another runtime runs; print how it ended)
+#   ruby bin/crosstest --db=/tmp/cross_test.db --mode=supervisor --child-framework=python \
+#     --child-workflow=crosstest_py_echo --child-input='{"msg": "hi"}'
+#
+#   # Worker mode (run crosstest_rb_echo for other runtimes' supervisors)
+#   ruby bin/crosstest --db=/tmp/cross_test.db --mode=worker --timeout=120
 
 require 'optparse'
 require 'json'
@@ -33,7 +40,10 @@ options = {
   data: nil,
   metadata: nil,
   target_instance: nil,
-  worker_id: 'ruby-crosstest-worker'
+  worker_id: 'ruby-crosstest-worker',
+  child_framework: nil,
+  child_workflow: nil,
+  child_input: nil
 }
 
 OptionParser.new do |opts|
@@ -47,7 +57,7 @@ OptionParser.new do |opts|
     options[:channel] = v
   end
 
-  opts.on('--mode MODE', 'Mode: subscriber, publisher, or send-to (required)') do |v|
+  opts.on('--mode MODE', 'Mode: subscriber, publisher, send-to, supervisor or worker (required)') do |v|
     options[:mode] = v
   end
 
@@ -55,7 +65,8 @@ OptionParser.new do |opts|
     options[:channel_mode] = v
   end
 
-  opts.on('--timeout SECONDS', Integer, 'Timeout in seconds for subscriber mode (default: 30)') do |v|
+  opts.on('--timeout SECONDS', Integer,
+          'Timeout in seconds for subscriber and supervisor mode; how long worker mode runs (default: 30)') do |v|
     options[:timeout] = v
   end
 
@@ -79,6 +90,18 @@ OptionParser.new do |opts|
     options[:worker_id] = v
   end
 
+  opts.on('--child-framework NAME', 'Supervisor mode: runtime that runs the child: python, go or ruby (default)') do |v|
+    options[:child_framework] = v
+  end
+
+  opts.on('--child-workflow NAME', "Supervisor mode: the child's workflow name (required)") do |v|
+    options[:child_workflow] = v
+  end
+
+  opts.on('--child-input JSON', "Supervisor mode: the child's input JSON (none: the runtime's empty input)") do |v|
+    options[:child_input] = JSON.parse(v)
+  end
+
   opts.on('-h', '--help', 'Show this help message') do
     puts opts
     exit
@@ -91,8 +114,13 @@ if options[:db].nil?
   exit 1
 end
 
-unless %w[subscriber publisher send-to].include?(options[:mode])
-  warn "Error: --mode must be 'subscriber', 'publisher', or 'send-to'"
+unless %w[subscriber publisher send-to supervisor worker].include?(options[:mode])
+  warn "Error: --mode must be 'subscriber', 'publisher', 'send-to', 'supervisor' or 'worker'"
+  exit 1
+end
+
+if options[:mode] == 'supervisor' && options[:child_workflow].nil?
+  warn 'Error: --child-workflow is required for supervisor mode'
   exit 1
 end
 
@@ -192,6 +220,39 @@ class CrosstestSendTo < Shikibu::Workflow
   end
 end
 
+# Echo workflow - a supervisor of another runtime starts it as its child
+class CrosstestRbEcho < Shikibu::Workflow
+  workflow_name 'crosstest_rb_echo'
+
+  def execute(msg: '')
+    { echo: msg, by: 'shikibu' }
+  end
+end
+
+# Wait until the supervisor ends and report how its child ended
+def wait_for_supervision(app, instance_id, timeout)
+  deadline = Time.now + timeout
+  while Time.now < deadline
+    sup = app.storage.get_instance(instance_id)
+    if sup && [Shikibu::Status::COMPLETED, Shikibu::Status::FAILED, Shikibu::Status::CANCELLED].include?(sup[:status])
+      children = sup[:output_data].is_a?(Hash) ? sup[:output_data][:children] : nil
+      child_id = children&.first&.dig(:instance_id) || "#{instance_id}:child:g1" # the last generation
+      child = app.storage.get_instance(child_id)
+      return {
+        supervisor_status: sup[:status],
+        child_instance_id: child[:instance_id],
+        child_framework: child[:framework],
+        child_status: child[:status],
+        child_input: child[:input_data],
+        child_output: child[:output_data]
+      }
+    end
+    sleep 0.1
+  end
+
+  raise "Timeout waiting for supervisor #{instance_id}"
+end
+
 # Helper to wait for workflow completion
 def wait_for_result(app, instance_id, timeout)
   deadline = Time.now + timeout
@@ -226,6 +287,23 @@ app = Shikibu::App.new(
 app.register(CrosstestSubscriber)
 app.register(CrosstestPublisher)
 app.register(CrosstestSendTo)
+app.register(CrosstestRbEcho)
+
+if options[:mode] == 'supervisor'
+  require 'shikibu/supervisor'
+  supervisor = Shikibu::Supervisor.define(
+    'crosstest_supervisor',
+    max_restarts: 3, within_seconds: 60, poll_seconds: 1,
+    children: [
+      Shikibu::Supervisor::ChildSpec.new(
+        name: 'child', workflow: options[:child_workflow],
+        framework: options[:child_framework] || Shikibu::FRAMEWORK,
+        input: options[:child_input], restart: Shikibu::Supervisor::TRANSIENT
+      )
+    ]
+  )
+  app.register(supervisor)
+end
 
 # Start the app (starts background worker)
 app.start
@@ -270,10 +348,28 @@ begin
              warn "Send-to instance started: #{instance_id}"
 
              wait_for_result(app, instance_id, 30)
+
+           when 'supervisor'
+             warn "Starting supervisor with a #{options[:child_framework] || Shikibu::FRAMEWORK} child " \
+                  "#{options[:child_workflow]}..."
+             instance_id = supervisor.start(app)
+             warn "Supervisor instance started: #{instance_id}"
+
+             wait_for_supervision(app, instance_id, options[:timeout])
+
+           when 'worker'
+             # Print one line once the app is running, then serve
+             # until the timeout or a signal
+             reader, writer = IO.pipe
+             %w[INT TERM].each { |sig| trap(sig) { writer.write_nonblock('.', exception: false) } }
+             puts JSON.generate(ready: true)
+             $stdout.flush
+             reader.wait_readable(options[:timeout])
+             nil
            end
 
   # Output result as JSON to stdout
-  puts JSON.pretty_generate(result)
+  puts JSON.pretty_generate(result) unless options[:mode] == 'worker'
 ensure
   app.shutdown
 end
