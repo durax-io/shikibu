@@ -27,6 +27,12 @@ module Shikibu
     class RackApp
       CONTENT_TYPE_JSON = 'application/json'
       CONTENT_TYPE_CLOUDEVENTS = 'application/cloudevents+json'
+      CONTENT_TYPE_CLOUDEVENTS_BATCH = 'application/cloudevents-batch+json'
+      # The attributes that every CloudEvent has (SEMANTICS §3c).
+      REQUIRED_ATTRIBUTES = %i[specversion id source type].freeze
+
+      # A request that holds no CloudEvent the endpoint can read.
+      class UnreadableEvent < StandardError; end
 
       def initialize(app = nil)
         @app = app
@@ -64,8 +70,8 @@ module Shikibu
 
         body = request.body.read
         event = parse_cloudevent(request, body)
-
-        return bad_request('Invalid CloudEvent: missing type') unless cloudevent?(event)
+        missing = missing_attributes(event)
+        return bad_request("Invalid CloudEvent: missing #{missing.join(', ')}") unless missing.empty?
 
         # Route event to workflow
         event_type = event[:type]
@@ -95,6 +101,8 @@ module Shikibu
         forbidden(e.message)
       rescue JSON::ParserError
         bad_request('Invalid JSON')
+      rescue UnreadableEvent => e
+        bad_request(e.message)
       rescue StandardError => e
         internal_error(e)
       end
@@ -155,29 +163,39 @@ module Shikibu
         not_found
       end
 
+      # Reads the event of a request in either content mode of the CloudEvents
+      # HTTP binding (SEMANTICS §3c): structured when its Content-Type is
+      # application/cloudevents+json, binary when it has a ce-specversion
+      # header. The body of any other request is read as a structured event.
       def parse_cloudevent(request, body)
-        content_type = request.content_type
+        content_type = request.content_type.to_s
+        if content_type.include?(CONTENT_TYPE_CLOUDEVENTS_BATCH)
+          raise UnreadableEvent, 'The batched content mode is not supported: send one event per request'
+        end
 
-        if content_type&.include?(CONTENT_TYPE_CLOUDEVENTS)
-          # Structured format
+        if content_type.include?(CONTENT_TYPE_CLOUDEVENTS) || !request.get_header('HTTP_CE_SPECVERSION')
           JSON.parse(body, symbolize_names: true)
         else
-          # Binary format - headers contain CloudEvents attributes
-          {
-            id: request.get_header('HTTP_CE_ID'),
-            source: request.get_header('HTTP_CE_SOURCE'),
-            type: request.get_header('HTTP_CE_TYPE'),
-            specversion: request.get_header('HTTP_CE_SPECVERSION') || '1.0',
-            shikibuinstanceid: request.get_header('HTTP_CE_SHIKIBUINSTANCEID'),
-            capabilitytoken: request.get_header('HTTP_CE_CAPABILITYTOKEN'),
-            data: JSON.parse(body, symbolize_names: true)
-          }
+          binary_event(request, body)
         end
       end
 
-      # The event type names the channel, so an event without one is refused.
-      def cloudevent?(event)
-        event.is_a?(Hash) && event[:type].is_a?(String) && !event[:type].empty?
+      # A binary-mode event: its attributes are the ce-* headers, its data
+      # the body (JSON), and its datacontenttype the Content-Type.
+      def binary_event(request, body)
+        event = request.env.each_with_object({}) do |(key, value), attributes|
+          attributes[key.delete_prefix('HTTP_CE_').downcase.to_sym] = value if key.start_with?('HTTP_CE_')
+        end
+        event[:datacontenttype] ||= request.content_type if request.content_type
+        event.merge(data: body.empty? ? nil : JSON.parse(body, symbolize_names: true))
+      end
+
+      # The required attributes that an event lacks or leaves empty. The type
+      # names the channel; the id tells a retried event from a new one.
+      def missing_attributes(event)
+        return REQUIRED_ATTRIBUTES unless event.is_a?(Hash)
+
+        REQUIRED_ATTRIBUTES.reject { |name| event[name].is_a?(String) && !event[name].empty? }
       end
 
       def find_event_handler(event_type)

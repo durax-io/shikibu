@@ -74,7 +74,7 @@ end
 
 ## CloudEvents Format
 
-The middleware accepts CloudEvents in structured content mode, and in binary mode (the attributes in `ce-*` headers, the data in the body):
+The middleware reads both content modes of the CloudEvents HTTP binding. A request with `Content-Type: application/cloudevents+json` is in structured mode: the body is the event. A request with a `ce-specversion` header is in binary mode: the attributes are its `ce-*` headers, the body is the data (JSON), and the `Content-Type` is the event's `datacontenttype`. The body of any other request is read as a structured event. The batched mode (`application/cloudevents-batch+json`) is not supported.
 
 ```http
 POST /events HTTP/1.1
@@ -103,6 +103,8 @@ Content-Type: application/cloudevents+json
 | `source` | Event source URI |
 | `id` | Unique event ID |
 
+An event without one of them is answered with HTTP 400 (not retryable), and nothing is stored.
+
 ### Optional Fields
 
 | Field | Description |
@@ -124,7 +126,8 @@ payment = wait_event('payment.confirmed', timeout: 3600)
 
 # HTTP request sends the event
 # POST /events
-# {"type": "payment.confirmed", "data": {"amount": 99.99}}
+# {"specversion": "1.0", "type": "payment.confirmed", "source": "/payments",
+#  "id": "pay-1", "data": {"amount": 99.99}}
 
 # Workflow resumes with the event data
 ```

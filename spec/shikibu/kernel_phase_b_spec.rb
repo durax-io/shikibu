@@ -269,7 +269,8 @@ RSpec.describe 'Phase B kernel rules' do
     before { Shikibu.app = app }
 
     def post_structured(event)
-      rack.post('/events', 'CONTENT_TYPE' => 'application/cloudevents+json', input: JSON.generate(event))
+      rack.post('/events', 'CONTENT_TYPE' => 'application/cloudevents+json',
+                           input: JSON.generate({ specversion: '1.0', **event }))
     end
 
     def stored(channel)
@@ -305,8 +306,8 @@ RSpec.describe 'Phase B kernel rules' do
 
     it 'accepts a valid token in the binary-mode header' do
       token = grant('channel_pub', 'pb.sealed')
-      res = rack.post('/events', 'CONTENT_TYPE' => 'application/json', 'HTTP_CE_ID' => '1',
-                                 'HTTP_CE_SOURCE' => 's', 'HTTP_CE_TYPE' => 'pb.sealed',
+      res = rack.post('/events', 'CONTENT_TYPE' => 'application/json', 'HTTP_CE_SPECVERSION' => '1.0',
+                                 'HTTP_CE_ID' => '1', 'HTTP_CE_SOURCE' => 's', 'HTTP_CE_TYPE' => 'pb.sealed',
                                  'HTTP_CE_CAPABILITYTOKEN' => token, input: '{"a":1}')
       expect(res.status).to eq(202)
       expect(stored('pb.sealed').first.to_s).not_to include(token)

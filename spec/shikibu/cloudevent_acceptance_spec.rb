@@ -127,4 +127,60 @@ RSpec.describe 'CloudEvents ingress acceptance' do
     expect(JSON.parse(res.body)).to include('error_type' => 'BadRequest', 'retryable' => false)
     expect(storage.db[:channel_messages].count).to eq(0)
   end
+
+  # Binary content mode: the attributes are ce-* headers, the body is the data.
+  def post_binary(type, body, **attributes)
+    env = { 'CONTENT_TYPE' => 'application/json', 'HTTP_CE_SPECVERSION' => '1.0', 'HTTP_CE_ID' => 'b1',
+            'HTTP_CE_SOURCE' => 'test', 'HTTP_CE_TYPE' => type, input: body }
+    attributes.each { |name, value| env["HTTP_CE_#{name.upcase}"] = value }
+    rack.post('/events', env)
+  end
+
+  def stored_metadata(channel)
+    JSON.parse(storage.db[:channel_messages].where(channel: channel).get(:metadata))
+  end
+
+  it 'reads a binary-mode event: its attributes from the ce-* headers, its data from the body' do
+    res = post_binary('ce.accepted_order', '{"order_id":"o-7"}', subject: 'orders', region: 'eu')
+    expect(res.status).to eq(202)
+    expect(statuses('ce.accepted_order')).to eq(['completed'])
+    expect(stored_metadata('ce.accepted_order')).to include(
+      'id' => 'b1', 'subject' => 'orders', 'region' => 'eu', 'datacontenttype' => 'application/json'
+    )
+  end
+
+  it 'reads the body of a request in neither content mode as a structured event' do
+    event = { id: 'e7', source: 'test', specversion: '1.0', type: 'ce.accepted_order', data: { order_id: 'o-8' } }
+    res = rack.post('/events', 'CONTENT_TYPE' => 'application/json', input: JSON.generate(event))
+    expect(res.status).to eq(202)
+    expect(statuses('ce.accepted_order')).to eq(['completed'])
+  end
+
+  it 'starts no workflow for a targeted event, in either content mode' do
+    responses = [post_event('ce.accepted_order', { order_id: 'o-9' }, shikibuinstanceid: 'target-2'),
+                 post_binary('ce.accepted_order', '{"order_id":"o-10"}', shikibuinstanceid: 'target-2')]
+    expect(responses.map(&:status)).to eq([202, 202])
+    expect(messages('ce.accepted_order:target-2')).to eq(2)
+    expect(statuses('ce.accepted_order')).to be_empty
+  end
+
+  it 'refuses an event without a required attribute, not to be retried' do
+    full = { id: 'e8', source: 'test', specversion: '1.0', type: 'ce.accepted_order', data: {} }
+    %i[specversion id source].each do |name|
+      res = rack.post('/events', 'CONTENT_TYPE' => 'application/cloudevents+json',
+                                 input: JSON.generate(full.except(name)))
+      expect(res.status).to eq(400)
+      expect(JSON.parse(res.body)).to include('error' => "Invalid CloudEvent: missing #{name}", 'retryable' => false)
+    end
+    res = rack.post('/events', 'CONTENT_TYPE' => 'application/json', 'HTTP_CE_SPECVERSION' => '1.0',
+                               'HTTP_CE_SOURCE' => 'test', 'HTTP_CE_TYPE' => 'ce.accepted_order', input: '{}')
+    expect(JSON.parse(res.body)).to include('error' => 'Invalid CloudEvent: missing id')
+    expect(storage.db[:channel_messages].count).to eq(0)
+  end
+
+  it 'refuses the batched content mode' do
+    res = rack.post('/events', 'CONTENT_TYPE' => 'application/cloudevents-batch+json', input: '[]')
+    expect(res.status).to eq(400)
+    expect(JSON.parse(res.body)['error']).to include('batched')
+  end
 end
