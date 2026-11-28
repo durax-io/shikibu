@@ -65,7 +65,7 @@ module Shikibu
         body = request.body.read
         event = parse_cloudevent(request, body)
 
-        return bad_request('Invalid CloudEvent') unless event
+        return bad_request('Invalid CloudEvent: missing type') unless cloudevent?(event)
 
         # Route event to workflow
         event_type = event[:type]
@@ -73,7 +73,10 @@ module Shikibu
         token = event[:capabilitytoken]
         authorize_publish(event_type, target_instance_id, token)
 
-        # Send event to waiting workflows (Point-to-Point or Broadcast)
+        # Send event to waiting workflows (Point-to-Point or Broadcast). The
+        # answer is 202 once the event is stored (SEMANTICS §3c): its channel
+        # message, and an instance of the workflow that handles its type. An
+        # error before that is a retryable 500.
         Shikibu.app.send_event(
           event_type,
           event[:data],
@@ -84,7 +87,7 @@ module Shikibu
         # Check if there's a workflow registered for this event type (only for broadcast)
         unless target_instance_id
           workflow_class = find_event_handler(event_type)
-          Shikibu.run(workflow_class, **(event[:data] || {})) if workflow_class
+          start_event_workflow(workflow_class, event[:data]) if workflow_class
         end
 
         accepted
@@ -93,7 +96,24 @@ module Shikibu
       rescue JSON::ParserError
         bad_request('Invalid JSON')
       rescue StandardError => e
-        internal_error(e.message)
+        internal_error(e)
+      end
+
+      # Store an instance of the workflow that handles an event, then run its
+      # first run. The event's data gives the input (none unless it is an
+      # object). Once the instance is stored the event is accepted, so an
+      # error in the first run is logged, not answered: the workflow failed,
+      # or the instance stays running and a worker resumes it.
+      def start_event_workflow(workflow_class, data)
+        _instance_id, first_run = Shikibu.app.create_workflow(workflow_class, **(data.is_a?(Hash) ? data : {}))
+        begin
+          first_run.call
+        rescue LockNotAcquiredError
+          nil # a worker claimed the new instance first and runs it
+        rescue StandardError => e
+          warn "[Shikibu::RackApp] Error in the first run of #{workflow_class.workflow_name}: " \
+               "#{e.class}: #{e.message}"
+        end
       end
 
       # A sealed channel takes events only with a valid channel_pub token
@@ -155,6 +175,11 @@ module Shikibu
         end
       end
 
+      # The event type names the channel, so an event without one is refused.
+      def cloudevent?(event)
+        event.is_a?(Hash) && event[:type].is_a?(String) && !event[:type].empty?
+      end
+
       def find_event_handler(event_type)
         Shikibu.workflow_registry.values.find do |wf|
           wf.event_handler && wf.workflow_name == event_type
@@ -190,7 +215,7 @@ module Shikibu
       end
 
       def bad_request(message)
-        json_response(400, { error: message })
+        json_response(400, { error: message, error_type: 'BadRequest', retryable: false })
       end
 
       def forbidden(message)
@@ -205,8 +230,8 @@ module Shikibu
         json_response(405, { error: 'Method not allowed' })
       end
 
-      def internal_error(message)
-        json_response(500, { error: message })
+      def internal_error(error)
+        json_response(500, { error: error.message, error_type: error.class.name, retryable: true })
       end
     end
   end

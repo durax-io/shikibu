@@ -135,6 +135,21 @@ module Shikibu
     # @param input [Hash] Input parameters
     # @return [String] Instance ID
     def start_workflow(workflow_class, instance_id: nil, sandboxed: false, **input)
+      instance_id, first_run = create_workflow(workflow_class, instance_id: instance_id, sandboxed: sandboxed, **input)
+      first_run.call
+      instance_id
+    rescue WaitForTimerSignal, WaitForChannelSignal
+      # Workflow suspended, return instance_id
+      instance_id
+    end
+
+    # Store a new instance of a workflow without running it. Until its first
+    # run takes the lock, the instance is running and unlocked, and a worker
+    # may claim it and run it instead.
+    # @return [Array(String, Proc)] Instance ID, and a proc that runs the first
+    #   run. The proc raises LockNotAcquiredError when a worker claimed the
+    #   instance first.
+    def create_workflow(workflow_class, instance_id: nil, sandboxed: false, **input)
       instance_id ||= SecureRandom.uuid
       parent_ctx = Thread.current[:shikibu_workflow_context]
       parent_instance_id = parent_ctx&.instance_id
@@ -145,18 +160,14 @@ module Shikibu
         end
       end
 
-      @replay_engine.start_workflow(
+      serialized_input = @replay_engine.create_workflow_instance(
         workflow_class,
         instance_id: instance_id,
         sandboxed: sandboxed,
         parent_instance_id: parent_instance_id,
         **input
       )
-
-      instance_id
-    rescue WaitForTimerSignal, WaitForChannelSignal
-      # Workflow suspended, return instance_id
-      instance_id
+      [instance_id, -> { @replay_engine.run_new_workflow(instance_id, workflow_class, serialized_input) }]
     end
 
     # Resume a workflow
@@ -237,6 +248,9 @@ module Shikibu
     # @param data [Object] Event data
     # @param metadata [Hash, nil] Optional metadata
     # @param target_instance_id [String, nil] If set, deliver only to this specific instance (Point-to-Point)
+    # Raises when the message cannot be stored. A delivery that fails after
+    # that is logged, not raised: the message stays pending on its channel,
+    # and the worker delivers it.
     def send_event(event_type, data, metadata: nil, target_instance_id: nil)
       full_metadata = (metadata || {}).merge(
         source_service: @service_name,
@@ -252,15 +266,8 @@ module Shikibu
 
       # Deliver to subscribers. Broadcast: the CHANNEL_MESSAGE NOTIFY sent by
       # publish_message wakes the worker's delivery loop.
-      if target_instance_id
-        # Point-to-Point: deliver only to specific instance
-        @storage.deliver_channel_message(
-          instance_id: target_instance_id,
-          channel: event_type,
-          message_id: message_id,
-          worker_id: @worker_id
-        )
-      end
+      # Point-to-Point: deliver only to specific instance
+      deliver_to_instance(target_instance_id, event_type, message_id) if target_instance_id
 
       # Call hook
       hooks&.on_event_sent&.call(event_type, @service_name, data)
@@ -275,6 +282,19 @@ module Shikibu
     attr_reader :notify_listener
 
     private
+
+    def deliver_to_instance(instance_id, channel, message_id)
+      @storage.deliver_channel_message(
+        instance_id: instance_id,
+        channel: channel,
+        message_id: message_id,
+        worker_id: @worker_id
+      )
+    rescue StandardError => e
+      warn "[Shikibu::App] Error delivering message #{message_id} of #{channel} to #{instance_id}: " \
+           "#{e.class}: #{e.message}"
+      nil
+    end
 
     def should_enable_listen_notify?
       return @use_listen_notify unless @use_listen_notify.nil?

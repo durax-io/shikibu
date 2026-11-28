@@ -128,20 +128,20 @@ payment = wait_event('payment.confirmed', timeout: 3600)
 Mark workflows as event handlers to start new instances:
 
 ```ruby
-class OrderEventHandler < Shikibu::Workflow
-  workflow_name 'order_event_handler'
-  event_handler true  # Enables automatic start on event
+class OrderCreated < Shikibu::Workflow
+  workflow_name 'order.created'  # The event type it handles
+  event_handler true             # Enables automatic start on event
 
-  def execute(event_type:, event_data:)
-    case event_type
-    when 'order.created'
-      activity :process do
-        OrderService.process(event_data['order_id'])
-      end
+  # The event's data gives the keyword arguments
+  def execute(order_id:, amount:)
+    activity :process do
+      OrderService.process(order_id)
     end
   end
 end
 ```
+
+An event of type `order.created` starts a new instance. A targeted event (`shikibuinstanceid`) starts none.
 
 ### Sealed Channels
 
@@ -157,10 +157,14 @@ The attribute is not stored with the event.
 
 | Code | Meaning |
 |------|---------|
-| 200 | Event accepted and processed |
-| 400 | Invalid CloudEvents format |
-| 403 | Sealed channel and no valid `capabilitytoken` |
-| 500 | Internal error |
+| 202 | Event stored |
+| 400 | Invalid CloudEvents format, or no `type` (not retryable) |
+| 403 | Sealed channel and no valid `capabilitytoken` (not retryable) |
+| 500 | The event could not be stored (retryable) |
+
+The endpoint answers 202 once the event is stored: its channel message, and an instance of the workflow that handles its type. The first run of that workflow and the delivery to a targeted instance run before the answer, but their errors do not change it. A workflow that fails in its first run has still accepted the event, and its instance is `failed`. A delivery that fails leaves the message pending, and the worker delivers it. Both errors are written to stderr.
+
+Events are delivered at least once: a sender that retries after a 500 or a lost answer can store the same event twice. A workflow that must not handle an event twice deduplicates on an id it receives. A workflow that waits for the event finds the CloudEvent `id` in the message's `metadata`; a workflow that the event starts gets only its `data`, so the sender puts an id there.
 
 ## Path Configuration
 
@@ -289,20 +293,24 @@ requests.post('http://localhost:9292/cloudevents',
 ```json
 // Response 400
 {
-  "error": "Invalid CloudEvents format",
-  "details": "Missing required field: type"
+  "error": "Invalid CloudEvent: missing type",
+  "error_type": "BadRequest",
+  "retryable": false
 }
 ```
 
-### Processing Error
+### Storage Error
 
 ```json
 // Response 500
 {
-  "error": "Event processing failed",
-  "details": "Database connection error"
+  "error": "database unreachable",
+  "error_type": "Sequel::DatabaseConnectionError",
+  "retryable": true
 }
 ```
+
+`error_type` is the class of the exception. Retry a response whose `retryable` is true.
 
 ## Logging
 

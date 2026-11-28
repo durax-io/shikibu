@@ -18,6 +18,19 @@ module Shikibu
     # @param input [Hash, Object] Input parameters (Hash for untyped, typed object for typed workflows)
     # @return [Object, nil] Workflow result or nil if suspended
     def start_workflow(workflow_class, instance_id:, sandboxed: false, parent_instance_id: nil, **input)
+      serialized_input = create_workflow_instance(
+        workflow_class,
+        instance_id: instance_id,
+        sandboxed: sandboxed,
+        parent_instance_id: parent_instance_id,
+        **input
+      )
+      run_new_workflow(instance_id, workflow_class, serialized_input)
+    end
+
+    # Store a new workflow instance, running and unlocked, without running it
+    # @return [Object] The serialized input, for run_new_workflow
+    def create_workflow_instance(workflow_class, instance_id:, sandboxed: false, parent_instance_id: nil, **input)
       # Serialize input for storage (handles typed inputs)
       serialized_input = workflow_class.serialize_input(input)
 
@@ -39,8 +52,14 @@ module Shikibu
         sandboxed: sandboxed,
         parent_instance_id: parent_instance_id
       )
+      serialized_input
+    end
 
-      # Execute the workflow
+    # Run the first run of an instance that create_workflow_instance stored.
+    # Raises LockNotAcquiredError when a worker claimed the instance first;
+    # that worker runs it.
+    # @return [Object, nil] Workflow result or nil if suspended
+    def run_new_workflow(instance_id, workflow_class, serialized_input)
       execute_workflow(instance_id, workflow_class, serialized_input, replaying: false)
     end
 
