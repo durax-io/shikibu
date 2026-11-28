@@ -93,7 +93,9 @@ RSpec.describe 'CloudEvents ingress acceptance' do
     expect { res = post_event('ce.payment', { amount: 1 }, shikibuinstanceid: 'target-1') }
       .to output(/Error delivering message .* to target-1/).to_stderr
     expect(res.status).to eq(202)
-    expect(messages('ce.payment')).to eq(1)
+    # On the target's direct channel: no other instance receives it
+    expect(messages('ce.payment:target-1')).to eq(1)
+    expect(messages('ce.payment')).to eq(0)
   end
 
   it 'answers a retryable 500 when the event cannot be stored' do

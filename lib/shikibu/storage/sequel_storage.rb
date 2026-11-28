@@ -5,6 +5,7 @@ require 'json'
 require 'securerandom'
 require_relative 'channel_ops'
 require_relative 'cursor_ops'
+require_relative 'wait_ops'
 require_relative 'actor_ops'
 require_relative 'sqlite_ops'
 
@@ -14,6 +15,7 @@ module Shikibu
     class SequelStorage
       include ChannelOps
       include BroadcastCursorOps
+      include ChannelWaitOps
       include ActorOps
       include SqliteOps
 

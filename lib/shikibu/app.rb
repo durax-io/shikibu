@@ -247,7 +247,9 @@ module Shikibu
     # @param event_type [String] Event type (channel name)
     # @param data [Object] Event data
     # @param metadata [Hash, nil] Optional metadata
-    # @param target_instance_id [String, nil] If set, deliver only to this specific instance (Point-to-Point)
+    # @param target_instance_id [String, nil] If set, the event is for this instance only (Point-to-Point):
+    #   it is stored on the instance's direct channel "{type}:{instance}", where wait_event in that
+    #   instance (or a direct receive) reads it
     # Raises when the message cannot be stored. A delivery that fails after
     # that is logged, not raised: the message stays pending on its channel,
     # and the worker delivers it.
@@ -257,9 +259,13 @@ module Shikibu
         published_at: Time.now.iso8601
       )
 
-      # Publish message to channel for persistence
+      # Publish message to channel for persistence. An event for one
+      # instance is stored on that instance's direct channel
+      # "{type}:{instance}" (SEMANTICS §3c): no other instance receives it,
+      # and wait_event in the target reads it.
+      channel = target_instance_id ? "#{event_type}:#{target_instance_id}" : event_type
       message_id = @storage.publish_message(
-        channel: event_type,
+        channel: channel,
         data: data,
         metadata: full_metadata
       )
@@ -267,7 +273,7 @@ module Shikibu
       # Deliver to subscribers. Broadcast: the CHANNEL_MESSAGE NOTIFY sent by
       # publish_message wakes the worker's delivery loop.
       # Point-to-Point: deliver only to specific instance
-      deliver_to_instance(target_instance_id, event_type, message_id) if target_instance_id
+      deliver_to_instance(target_instance_id, event_type, channel, message_id) if target_instance_id
 
       # Call hook
       hooks&.on_event_sent&.call(event_type, @service_name, data)
@@ -283,13 +289,20 @@ module Shikibu
 
     private
 
-    def deliver_to_instance(instance_id, channel, message_id)
-      @storage.deliver_channel_message(
+    # Deliver a targeted event on the target's direct channel. A target that
+    # waits on the event type alone (a wait_event that began before targeted
+    # events were stored there) is returned to running instead, and its next
+    # wait_event reads the event.
+    def deliver_to_instance(instance_id, event_type, channel, message_id)
+      delivered = @storage.deliver_channel_message(
         instance_id: instance_id,
         channel: channel,
         message_id: message_id,
         worker_id: @worker_id
       )
+      delivered || @storage.resume_wait_on_channel_alone(instance_id: instance_id, channel: event_type,
+                                                         worker_id: @worker_id)
+      delivered
     rescue StandardError => e
       warn "[Shikibu::App] Error delivering message #{message_id} of #{channel} to #{instance_id}: " \
            "#{e.class}: #{e.message}"

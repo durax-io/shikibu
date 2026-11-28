@@ -383,11 +383,10 @@ module Shikibu
             storage.update_instance_status(instance_id, Status::RUNNING, lock_id: lock_id)
           end
 
-          # Clear the wait (fired, or stale when not waiting); the
-          # subscription (and its broadcast cursor) stays
-          storage.db[:channel_subscriptions]
-                 .where(instance_id: instance_id, channel: channel)
-                 .update(activity_id: nil, timeout_at: nil)
+          # Clear the wait (fired, or stale when not waiting), on every
+          # subscription it is registered on; the subscriptions (and their
+          # broadcast cursors) stay
+          storage.end_channel_wait(instance_id: instance_id, channel: channel)
         end
       end
     rescue InstanceTerminatedError

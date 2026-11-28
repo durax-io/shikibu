@@ -19,6 +19,8 @@ Channels enable:
 | Competing | `ChannelMode::COMPETING` | Each message goes to exactly one subscriber |
 | Direct | `ChannelMode::DIRECT` | Send to a specific instance |
 
+A direct channel (`send_to`, or a [targeted event](events/wait-event.md#targeted-event-delivery-shikibuinstanceid)) is the instance's mailbox: it keeps what is sent to it, so a direct receive also gets the messages sent before the instance subscribed.
+
 ## Basic Usage
 
 ### Subscribe and Receive

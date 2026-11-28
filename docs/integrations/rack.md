@@ -147,7 +147,7 @@ class OrderCreated < Shikibu::Workflow
 end
 ```
 
-An event of type `order.created` starts a new instance. A targeted event (`shikibuinstanceid`) starts none.
+An event of type `order.created` starts a new instance. A targeted event (`shikibuinstanceid`) starts none: it is stored on the target instance's direct channel `type:{instance_id}`, where `wait_event` in that instance receives it (see [Targeted Event Delivery](../core-features/events/wait-event.md#targeted-event-delivery-shikibuinstanceid)).
 
 ### Sealed Channels
 

@@ -95,12 +95,12 @@ module Shikibu
       # registered wait (it is satisfied) and, for broadcast, advance the
       # cursor past the message's row id.
       def mark_channel_message_consumed(instance_id:, channel:, cursor_message_id: nil)
-        updates = { activity_id: nil, timeout_at: nil }
         if cursor_message_id
-          updates[:cursor_message_id] = cursor_message_id
+          @db[:channel_subscriptions].where(instance_id: instance_id, channel: channel)
+                                     .update(cursor_message_id: cursor_message_id)
           record_broadcast_delivery_cursor(instance_id: instance_id, channel: channel, cursor_id: cursor_message_id)
         end
-        @db[:channel_subscriptions].where(instance_id: instance_id, channel: channel).update(updates)
+        end_channel_wait(instance_id: instance_id, channel: channel)
       end
 
       # Cleanup old channel messages older than retention_days
@@ -130,7 +130,7 @@ module Shikibu
         row = @db[:channel_messages]
               .where(channel: channel)
               .exclude(message_id: hidden_claims)
-              .order(:published_at)
+              .order(:id)
               .first
         deserialize_channel_message(row)
       end
@@ -206,22 +206,36 @@ module Shikibu
       # the missed-wakeup window between the caller's pending check and the
       # wait registration.
       #
+      # also_channels are further [channel, mode] pairs the same receive
+      # waits on (wait_event also waits on the instance's own direct
+      # channel): a message pending on any of them keeps the instance
+      # running; otherwise the wait is registered on each, its timeout on
+      # channel only.
+      #
       # @return [Boolean] true if the wait was registered, false if a pending
       #   message was found (workflow left running, lock released)
       # @raise [LockLostError] unless worker_id still holds the lock
       # @raise [InstanceTerminatedError] if the instance already terminated
-      def register_channel_wait(instance_id:, worker_id:, channel:, mode:, activity_id:, timeout_at: nil)
+      def register_channel_wait(instance_id:, worker_id:, channel:, mode:, activity_id:, timeout_at: nil,
+                                also_channels: [])
+        waits = [[channel, mode], *also_channels].uniq(&:first)
         immediate_transaction do
           # A broadcast subscription this registration creates takes its
           # cursor before the re-check. Taken after it, under READ COMMITTED
           # the cursor could pass a message committed in between that the
           # re-check missed, and the requeue backstop would never see it.
-          if mode == ChannelMode::BROADCAST && get_subscription(instance_id: instance_id, channel: channel).nil?
-            subscribe_to_channel(instance_id: instance_id, channel: channel, mode: mode)
+          waits.each do |wait_channel, wait_mode|
+            if wait_mode == ChannelMode::BROADCAST && get_subscription(instance_id: instance_id,
+                                                                       channel: wait_channel).nil?
+              subscribe_to_channel(instance_id: instance_id, channel: wait_channel, mode: wait_mode)
+            end
           end
 
           # Re-check pending inside the tx
-          if pending_channel_message?(instance_id: instance_id, channel: channel, mode: mode)
+          pending = waits.any? do |wait_channel, wait_mode|
+            pending_channel_message?(instance_id: instance_id, channel: wait_channel, mode: wait_mode)
+          end
+          if pending
             # Release the lock only (fenced); keep status='running' so the
             # resumable sweep replays into the pending message.
             raise LockLostError, instance_id if release_lock(instance_id, worker_id).zero?
@@ -239,13 +253,15 @@ module Shikibu
                               updated_at: current_timestamp)
           raise_status_write_refused(instance_id, worker_id) if suspended.zero?
 
-          subscribe_to_channel(
-            instance_id: instance_id,
-            channel: channel,
-            mode: mode,
-            activity_id: activity_id,
-            timeout_at: timeout_at
-          )
+          waits.each_with_index do |(wait_channel, wait_mode), index|
+            subscribe_to_channel(
+              instance_id: instance_id,
+              channel: wait_channel,
+              mode: wait_mode,
+              activity_id: activity_id,
+              timeout_at: index.zero? ? timeout_at : nil
+            )
+          end
           true
         end
       end
@@ -404,17 +420,18 @@ module Shikibu
         message
       end
 
-      # Consume a delivered message and clear the subscription's wait
+      # Consume a delivered message and clear the wait, on every
+      # subscription it is registered on
       def consume_delivered_message(sub, message)
-        waits = @db[:channel_subscriptions].where(instance_id: sub[:instance_id], channel: sub[:channel])
         if sub[:mode] == ChannelMode::BROADCAST
-          waits.update(cursor_message_id: message[:id], activity_id: nil, timeout_at: nil)
+          @db[:channel_subscriptions].where(instance_id: sub[:instance_id], channel: sub[:channel])
+                                     .update(cursor_message_id: message[:id])
           record_broadcast_delivery_cursor(instance_id: sub[:instance_id], channel: sub[:channel],
                                            cursor_id: message[:id])
         else
           delete_channel_message(message[:message_id])
-          waits.update(activity_id: nil, timeout_at: nil)
         end
+        end_channel_wait(instance_id: sub[:instance_id], channel: sub[:channel])
       end
     end
   end

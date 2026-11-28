@@ -357,7 +357,8 @@ module Shikibu
         channel: signal.channel,
         mode: signal.mode,
         activity_id: signal.activity_id,
-        timeout_at: signal.timeout_at
+        timeout_at: signal.timeout_at,
+        also_channels: signal.also_channels
       )
     end
 

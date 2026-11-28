@@ -139,13 +139,17 @@ module Shikibu
 
   # Internal signal for workflow suspension (waiting for channel message)
   class WaitForChannelSignal < Error
-    attr_reader :channel, :mode, :timeout_at, :activity_id
+    attr_reader :channel, :mode, :timeout_at, :activity_id, :also_channels
 
-    def initialize(channel:, mode:, timeout_at: nil, activity_id: nil)
+    # also_channels: further [channel, mode] pairs the same receive waits on
+    # (wait_event also waits on the instance's own direct channel, where the
+    # events targeted at it are stored)
+    def initialize(channel:, mode:, timeout_at: nil, activity_id: nil, also_channels: [])
       @channel = channel
       @mode = mode
       @timeout_at = timeout_at
       @activity_id = activity_id
+      @also_channels = also_channels
       super("Waiting for message on channel #{channel}")
     end
   end

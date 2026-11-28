@@ -178,7 +178,10 @@ module Shikibu
     # @param mode [Symbol, String] Subscription mode
     # @return [Message] Received message
     # @raise [MessageTimeoutError] If timeout expires
-    def receive(ctx, channel, timeout: nil, mode: :broadcast, capability_token: nil)
+    # targeted_events (wait_event) also reads the instance's own direct
+    # channel "{channel}:{instance_id}", where the CloudEvents targeted at it
+    # are stored, and takes the oldest pending message of the two.
+    def receive(ctx, channel, timeout: nil, mode: :broadcast, capability_token: nil, targeted_events: false)
       ctx.raise_if_run_aborted!
       mode_str = mode.to_s
       activity_id = ctx.generate_activity_id("receive:#{channel}")
@@ -212,14 +215,16 @@ module Shikibu
       end
       mode_str = subscribed_mode(ctx, actual_channel, mode_str)
 
+      sources = TargetedReceive.sources(ctx, channel, actual_channel, mode_str, targeted_events)
+
       # Try to get pending message immediately (consumed atomically with
       # its history record)
-      message = take_pending_message(ctx, actual_channel, mode_str) do |msg|
-        record_message_received(ctx, activity_id, actual_channel, msg)
+      message = take_pending_message(ctx, sources) do |msg|
+        record_message_received(ctx, activity_id, msg.channel, msg)
       end
       if message
         # Call hook
-        ctx.hooks&.on_event_received&.call(ctx.instance_id, actual_channel, message.data)
+        ctx.hooks&.on_event_received&.call(ctx.instance_id, message.channel, message.data)
 
         return message
       end
@@ -231,7 +236,8 @@ module Shikibu
         channel: actual_channel,
         mode: mode_str == ChannelMode::DIRECT ? ChannelMode::COMPETING : mode_str,
         timeout_at: timeout_at,
-        activity_id: activity_id
+        activity_id: activity_id,
+        also_channels: TargetedReceive.also_channels(sources, actual_channel)
       )
     end
 
@@ -324,7 +330,7 @@ module Shikibu
       message = Shikibu.deterministic_step(ctx, "try_receive:#{channel}") do
         enforce_direct_privacy(ctx, channel) unless mode_str == ChannelMode::DIRECT
         enforce_channel_capability(ctx, 'channel_sub', channel, capability_token)
-        take_pending_message(ctx, actual_channel, subscribed_mode(ctx, actual_channel, mode_str))&.to_h
+        take_pending_message(ctx, [[actual_channel, subscribed_mode(ctx, actual_channel, mode_str)]])&.to_h
       end
       message && Message.new(**message.slice(:id, :channel, :data, :metadata, :published_at))
     end
@@ -398,21 +404,22 @@ module Shikibu
         raise InvalidArgumentError, "Invalid channel mode: #{mode}. Must be one of: #{ChannelMode::ALL.join(', ')}"
       end
 
-      # Take the next pending message for this instance and consume it in
-      # one transaction with the caller's history record (the block):
+      # Take the next pending message for this instance, from the first of
+      # sources ([channel, mode] pairs) that has one, and consume it in one
+      # transaction with the caller's history record (the block):
       # competing/direct deletes the message and its claim, broadcast
       # advances the cursor; a wait still registered on the subscription
       # (requeued instance) is satisfied and cleared.
-      def take_pending_message(ctx, channel, mode)
+      def take_pending_message(ctx, sources)
         ctx.storage.transaction do
           # Lock proof first: a run that lost its lease consumes nothing
           ctx.storage.assert_lock_held!(ctx.instance_id, ctx.lock_id) if ctx.lock_id
-          message, claimed, row_id = try_receive_immediate(ctx, channel, mode)
+          message, claimed, row_id = sources.lazy.map { |source| try_receive_immediate(ctx, *source) }.find(&:first)
           next nil unless message
 
           yield message if block_given?
           ctx.storage.delete_channel_message(message.id) if claimed
-          ctx.storage.mark_channel_message_consumed(instance_id: ctx.instance_id, channel: channel,
+          ctx.storage.mark_channel_message_consumed(instance_id: ctx.instance_id, channel: message.channel,
                                                     cursor_message_id: claimed ? nil : row_id)
           message
         end

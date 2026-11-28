@@ -201,6 +201,14 @@ curl -X POST http://localhost:9292/events \
   }'
 ```
 
+The event is stored on the instance's direct channel, `payment.confirmed:<instance ID>`, so no other instance receives it. In that instance, `wait_event('payment.confirmed')` receives it like the events sent to every waiter of the type:
+
+- An event that arrives before the instance calls `wait_event` waits in the direct channel until it does.
+- When events are pending on both channels, `wait_event` returns the oldest first.
+- The wait ends at the first event on either channel, and its timeout covers both.
+
+A direct receive (`receive('payment.confirmed', mode: :direct)`) reads it too. A plain `receive('payment.confirmed')` reads only the events sent to every waiter.
+
 **Use cases:**
 - Request-response patterns from external systems
 - Correlating events with specific workflow instances

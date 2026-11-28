@@ -329,8 +329,13 @@ module Shikibu
       ctx.recur(**new_input)
     end
 
+    # Also receives the events targeted at this instance (shikibuinstanceid),
+    # which are stored on its own direct channel "{event_type}:{instance_id}"
+    # so that no other instance sees them; the oldest pending event of the
+    # two channels comes first, and a targeted event that arrived before the
+    # wait is not lost.
     def wait_event(event_type, timeout: nil)
-      receive(event_type, timeout: timeout, mode: ChannelMode::BROADCAST)
+      Channels.receive(ctx, event_type, timeout: timeout, mode: ChannelMode::BROADCAST, targeted_events: true)
     end
 
     def instance_id
