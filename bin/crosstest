@@ -21,6 +21,12 @@
 #
 #   # Worker mode (run crosstest_rb_echo for other runtimes' supervisors)
 #   ruby bin/crosstest --db=/tmp/cross_test.db --mode=worker --timeout=120
+#
+#   # Wait-event mode (wait for one event of a type with wait_event and print it)
+#   ruby bin/crosstest --db=/tmp/cross_test.db --mode=wait-event --event-type=order.shipped --timeout=30
+#
+#   # Post-event mode (send a structured CloudEvent through the Rack endpoint, in this process)
+#   ruby bin/crosstest --db=/tmp/cross_test.db --mode=post-event --event='{"specversion": "1.0", ...}'
 
 require 'optparse'
 require 'json'
@@ -43,7 +49,9 @@ options = {
   worker_id: 'ruby-crosstest-worker',
   child_framework: nil,
   child_workflow: nil,
-  child_input: nil
+  child_input: nil,
+  event_type: nil,
+  event: nil
 }
 
 OptionParser.new do |opts|
@@ -57,7 +65,8 @@ OptionParser.new do |opts|
     options[:channel] = v
   end
 
-  opts.on('--mode MODE', 'Mode: subscriber, publisher, send-to, supervisor or worker (required)') do |v|
+  opts.on('--mode MODE',
+          'Mode: subscriber, publisher, send-to, supervisor, worker, wait-event or post-event (required)') do |v|
     options[:mode] = v
   end
 
@@ -66,7 +75,8 @@ OptionParser.new do |opts|
   end
 
   opts.on('--timeout SECONDS', Integer,
-          'Timeout in seconds for subscriber and supervisor mode; how long worker mode runs (default: 30)') do |v|
+          'Timeout in seconds for subscriber, supervisor, wait-event and post-event mode; ' \
+          'how long worker mode runs (default: 30)') do |v|
     options[:timeout] = v
   end
 
@@ -102,6 +112,9 @@ OptionParser.new do |opts|
     options[:child_input] = JSON.parse(v)
   end
 
+  opts.on('--event-type TYPE', 'Wait-event mode: the type to wait for (required)') { |v| options[:event_type] = v }
+  opts.on('--event JSON', 'Post-event mode: the structured CloudEvent to send (required)') { |v| options[:event] = v }
+
   opts.on('-h', '--help', 'Show this help message') do
     puts opts
     exit
@@ -114,9 +127,24 @@ if options[:db].nil?
   exit 1
 end
 
-unless %w[subscriber publisher send-to supervisor worker].include?(options[:mode])
-  warn "Error: --mode must be 'subscriber', 'publisher', 'send-to', 'supervisor' or 'worker'"
+unless %w[subscriber publisher send-to supervisor worker wait-event post-event].include?(options[:mode])
+  warn "Error: --mode must be 'subscriber', 'publisher', 'send-to', 'supervisor', 'worker', 'wait-event' " \
+       "or 'post-event'"
   exit 1
+end
+
+if options[:mode] == 'wait-event' && options[:event_type].nil?
+  warn 'Error: --event-type is required for wait-event mode'
+  exit 1
+end
+
+if options[:mode] == 'post-event'
+  begin
+    JSON.parse(options[:event].to_s)
+  rescue JSON::ParserError
+    warn 'Error: --event must be a CloudEvent in JSON for post-event mode'
+    exit 1
+  end
 end
 
 if options[:mode] == 'supervisor' && options[:child_workflow].nil?
@@ -229,6 +257,29 @@ class CrosstestRbEcho < Shikibu::Workflow
   end
 end
 
+# Wait-event workflow - waits for one event of a type. The CloudEvents
+# endpoint of any runtime may have stored it, and any runtime may have
+# delivered it.
+class CrosstestWaitEvent < Shikibu::Workflow
+  workflow_name 'crosstest_wait_event'
+
+  def execute(event_type:, timeout_seconds:)
+    warn "[WaitEvent] Waiting for an event of type '#{event_type}' (instance: #{instance_id})"
+    event = wait_event(event_type, timeout: timeout_seconds)
+    { received: true, data: event.data, cloudevent: event.cloudevent }
+  rescue Shikibu::MessageTimeoutError
+    { received: false, error: 'timeout' }
+  end
+end
+
+# Wait until no workflow waits on channel any more: the worker of this app
+# delivered the message to them
+def wait_for_delivery(app, channel, timeout)
+  deadline = Time.now + timeout
+  waits = app.storage.db[:channel_subscriptions].where(channel: channel).exclude(activity_id: nil)
+  sleep 0.1 until waits.empty? || Time.now > deadline
+end
+
 # Wait until the supervisor ends and report how its child ended
 def wait_for_supervision(app, instance_id, timeout)
   deadline = Time.now + timeout
@@ -288,6 +339,7 @@ app.register(CrosstestSubscriber)
 app.register(CrosstestPublisher)
 app.register(CrosstestSendTo)
 app.register(CrosstestRbEcho)
+app.register(CrosstestWaitEvent)
 
 if options[:mode] == 'supervisor'
   require 'shikibu/supervisor'
@@ -356,6 +408,34 @@ begin
              warn "Supervisor instance started: #{instance_id}"
 
              wait_for_supervision(app, instance_id, options[:timeout])
+
+           when 'wait-event'
+             warn 'Starting wait-event workflow...'
+             instance_id = app.start_workflow(
+               CrosstestWaitEvent,
+               event_type: options[:event_type],
+               timeout_seconds: options[:timeout]
+             )
+             warn "Wait-event instance started: #{instance_id}"
+
+             wait_for_result(app, instance_id, options[:timeout] + 10)
+
+           when 'post-event'
+             # The endpoint stores the event, and the worker of this app
+             # delivers it to the workflows waiting for its type, whatever
+             # runtime runs them
+             require 'rack/mock'
+             Shikibu.app = app
+             response = Rack::MockRequest.new(Shikibu::Middleware::RackApp.new)
+                                         .post('/events', 'CONTENT_TYPE' => 'application/cloudevents+json',
+                                                          input: options[:event])
+             warn "The endpoint answered #{response.status}"
+             if response.status == 202
+               wait_for_delivery(app, JSON.parse(options[:event])['type'], options[:timeout])
+               { status: 202 }
+             else
+               { status: response.status, body: response.body }
+             end
 
            when 'worker'
              # Print one line once the app is running, then serve
