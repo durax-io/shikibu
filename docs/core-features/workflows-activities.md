@@ -355,7 +355,7 @@ Status values:
 
 ## Standalone Activities
 
-`Shikibu::Activity#call` follows the same rules as `activity(...)` inside a workflow: an activity that gives up is recorded as failed, a storage error aborts the run, and a SQLite write conflict restarts the attempt in a new transaction.
+`Shikibu::Activity#call` follows the same rules as `activity(...)` inside a workflow: an activity that gives up is recorded as failed, a storage error aborts the run, and a write conflict (a SQLite busy error, a PostgreSQL or MySQL deadlock) restarts the attempt in a new transaction.
 
 ## Best Practices
 

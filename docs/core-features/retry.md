@@ -183,7 +183,7 @@ end
 
 ## Failures and Transactions
 
-An activity that gives up (a `Shikibu::TerminalError` or retries exhausted) is recorded as failed, also when it is transactional. A replay raises the recorded error instead of running the activity again. Each attempt runs in its own transaction, so a failed attempt leaves no writes behind. A SQLite write conflict restarts the attempt in a new transaction and does not count as a retry.
+An activity that gives up (a `Shikibu::TerminalError` or retries exhausted) is recorded as failed, also when it is transactional. A replay raises the recorded error instead of running the activity again. Each attempt runs in its own transaction, so a failed attempt leaves no writes behind. A write conflict (a SQLite busy error, a PostgreSQL or MySQL deadlock) restarts the attempt in a new transaction, up to 10 times, and does not count as a retry.
 
 ## Retry Hooks
 

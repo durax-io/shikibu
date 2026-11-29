@@ -310,6 +310,12 @@ messages = Shikibu::Tasks.read_channel_after(ctx, 'orders', 0)
 next_cursor = messages.last[:id] unless messages.empty?
 ```
 
+### Message Order
+
+A channel's messages are read in the order of their ids, and a waiting subscriber is handed the oldest message it may receive, whichever publish woke it. On PostgreSQL and MySQL the ids of a channel also commit in that order: an insert into a channel takes the channel's insert lock until its transaction ends, so a reader never moves past a message that commits later. Publishes to one channel therefore commit one at a time, and an activity that publishes holds its channels until it commits.
+
+Two transactions that publish to two channels in opposite orders can deadlock. The database aborts one of them: an activity attempt it aborts is restarted in a new transaction (not a retry), and a workflow-level `publish`, `send_to` or task call it aborts ends the run, which a later run replays.
+
 ## Use Cases
 
 ### Fan-out / Fan-in
