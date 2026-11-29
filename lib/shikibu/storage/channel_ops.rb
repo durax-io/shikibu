@@ -26,15 +26,24 @@ module Shikibu
         end
       end
 
+      # How many messages of a competing channel a delivery considers, the
+      # oldest visible ones first
+      DELIVERY_CANDIDATES = 10
+
       # Deliver a pending channel message to an instance waiting on channel,
       # under the instance lock (fresh epoch identity) with fenced writes.
       # Only a registered wait takes a message: the instance must be
       # waiting_for_message with the wait's activity id on the subscription;
       # anyone else leaves the message pending for its next receive.
-      # Broadcast delivers the oldest message after the subscriber's cursor
-      # (so concurrent publishes are never skipped) and advances the cursor;
-      # competing/direct claims message_id (or the oldest visible message)
-      # and deletes it with its claim once the history record is written.
+      # The message is the oldest one the instance may receive now on the
+      # subscriptions its wait is registered on (SEMANTICS §3, #next_delivery):
+      # broadcast advances the cursor past it; competing/direct claims it and
+      # deletes it with its claim once the history record is written.
+      # message_id, the message whose publish woke the instance, plays no
+      # part: the wakes of two publishes run after their commits, in either
+      # order, and handing over the later message first would deliver the two
+      # out of order. A message already consumed or received is not pending,
+      # so a late wake delivers it no second time.
       # @param worker_id [String] Worker ID (an epoch suffix is added)
       # @return [Hash, nil] Delivery result or nil if nothing was delivered
       def deliver_channel_message(instance_id:, channel:, worker_id:, message_id: nil)
@@ -43,11 +52,9 @@ module Shikibu
 
         begin
           result = immediate_transaction do
-            sub = @db[:channel_subscriptions]
-                  .where(instance_id: instance_id, channel: channel)
-                  .exclude(activity_id: nil)
-                  .first
-            next nil unless sub
+            subscriptions = @db[:channel_subscriptions].where(instance_id: instance_id)
+            activity_id = subscriptions.where(channel: channel).get(:activity_id)
+            next nil unless activity_id
 
             # Conditional flip: only a waiting instance is resumed by delivery
             resumed = @db[:workflow_instances]
@@ -55,22 +62,22 @@ module Shikibu
                       .update(status: Status::RUNNING, updated_at: current_timestamp)
             next nil if resumed.zero?
 
-            message = deliverable_message(sub, message_id)
+            message, sub = next_delivery(instance_id, subscriptions.where(activity_id: activity_id).all)
             raise Sequel::Rollback unless message
 
             recorded = append_history(
               lock_id: lock_id,
               instance_id: instance_id,
-              activity_id: sub[:activity_id],
+              activity_id: activity_id,
               event_type: EventType::CHANNEL_MESSAGE_RECEIVED,
-              event_data: received_record(channel, message)
+              event_data: received_record(sub[:channel], message)
             )
             # The wait already has an outcome: leave the message unconsumed
             raise Sequel::Rollback unless recorded
 
             consume_delivered_message(sub, message)
 
-            { instance_id: instance_id, activity_id: sub[:activity_id] }
+            { instance_id: instance_id, activity_id: activity_id }
           end
 
           # Send NOTIFY for workflow resumable (outside transaction for PostgreSQL)
@@ -78,7 +85,8 @@ module Shikibu
 
           result
         rescue StandardError => e
-          warn "[Shikibu::Storage] Failed to deliver on #{channel} to #{instance_id}: #{e.class}: #{e.message}"
+          warn "[Shikibu::Storage] Failed to deliver on #{channel} (woken by #{message_id}) to #{instance_id}: " \
+               "#{e.class}: #{e.message}"
           nil
         ensure
           release_lock(instance_id, lock_id)
@@ -118,25 +126,7 @@ module Shikibu
       end
 
       def get_next_competing_message(channel, instance_id)
-        # Hidden only when a *different live* instance holds a fresh claim.
-        # Own claims stay visible (replay drain); stale or terminal-owner
-        # claims are reclaimable via claim_message takeover.
-        stale_before = Time.now.utc - ChannelOps::CHANNEL_CLAIM_STALE_SECONDS
-        terminal_owners = @db[:workflow_instances]
-                          .where(status: %w[completed failed cancelled])
-                          .select(:instance_id)
-        hidden_claims = @db[:channel_message_claims]
-                        .exclude(instance_id: instance_id)
-                        .where { claimed_at >= stale_before }
-                        .exclude(instance_id: terminal_owners)
-                        .select(:message_id)
-
-        row = @db[:channel_messages]
-              .where(channel: channel)
-              .exclude(message_id: hidden_claims)
-              .order(:id)
-              .first
-        deserialize_channel_message(row)
+        deserialize_channel_message(visible_competing_messages(channel, instance_id).order(:id).first)
       end
 
       def get_next_broadcast_message(channel, _instance_id, cursor_id)
@@ -330,19 +320,7 @@ module Shikibu
             .where { id > cursor }
             .empty?
         else # competing (+ direct, which resolves to a private channel)
-          stale_before = Time.now.utc - CHANNEL_CLAIM_STALE_SECONDS
-          terminal_owners = @db[:workflow_instances]
-                            .where(status: %w[completed failed cancelled])
-                            .select(:instance_id)
-          hidden_claims = @db[:channel_message_claims]
-                          .exclude(instance_id: instance_id)
-                          .where { claimed_at >= stale_before }
-                          .exclude(instance_id: terminal_owners)
-                          .select(:message_id)
-          !@db[:channel_messages]
-            .where(channel: channel)
-            .exclude(message_id: hidden_claims)
-            .empty?
+          !visible_competing_messages(channel, instance_id).empty?
         end
       end
 
@@ -412,23 +390,50 @@ module Shikibu
         end
       end
 
-      # The message deliver_channel_message should hand to sub, or nil
-      def deliverable_message(sub, message_id)
+      # The messages of a competing channel that instance_id may claim, as a
+      # dataset. A message is hidden only while a *different live* instance
+      # holds a fresh claim on it: the instance's own claims stay visible
+      # (replay drain), and stale or terminal-owner claims are taken over by
+      # claim_message.
+      def visible_competing_messages(channel, instance_id)
+        stale_before = Time.now.utc - CHANNEL_CLAIM_STALE_SECONDS
+        terminal_owners = @db[:workflow_instances].where(status: Status::TERMINAL).select(:instance_id)
+        hidden_claims = @db[:channel_message_claims]
+                        .exclude(instance_id: instance_id)
+                        .where { claimed_at >= stale_before }
+                        .exclude(instance_id: terminal_owners)
+                        .select(:message_id)
+        @db[:channel_messages].where(channel: channel).exclude(message_id: hidden_claims)
+      end
+
+      # The message a delivery hands instance_id, whose wait is registered on
+      # subs, with the subscription it comes from ([message, sub]; nil when
+      # there is none): the oldest message the instance may receive now, as
+      # its receive would take them (SEMANTICS §3). On a broadcast
+      # subscription that is the first message after its cursor; on a
+      # competing one (a direct channel is one), the first message it can
+      # claim, which is claimed here. Across the subscriptions of one wait
+      # (wait_event waits on the event type and the instance's direct
+      # channel) the smaller row id comes first.
+      def next_delivery(instance_id, subs)
+        candidates = subs.flat_map { |sub| delivery_candidates(sub).map { |message| [message, sub] } }
+        candidates.sort_by { |message, _| message[:id] }.find do |message, sub|
+          sub[:mode] == ChannelMode::BROADCAST ||
+            claim_message_in_transaction(message_id: message[:message_id], instance_id: instance_id)
+        end
+      end
+
+      # The pending messages of sub a delivery may hand over, oldest first
+      def delivery_candidates(sub)
         if sub[:mode] == ChannelMode::BROADCAST
           cursor = broadcast_delivery_cursor(instance_id: sub[:instance_id], channel: sub[:channel]) ||
                    sub[:cursor_message_id]
-          return get_next_broadcast_message(sub[:channel], sub[:instance_id], cursor)
+          return [get_next_broadcast_message(sub[:channel], sub[:instance_id], cursor)].compact
         end
 
-        message = if message_id
-                    deserialize_channel_message(@db[:channel_messages].where(message_id: message_id).first)
-                  else
-                    get_next_competing_message(sub[:channel], sub[:instance_id])
-                  end
-        return nil unless message
-        return nil unless claim_message_in_transaction(message_id: message[:message_id], instance_id: sub[:instance_id])
-
-        message
+        visible_competing_messages(sub[:channel], sub[:instance_id])
+          .order(:id).limit(DELIVERY_CANDIDATES).all
+          .map { |row| deserialize_channel_message(row) }
       end
 
       # Consume a delivered message and clear the wait, on every
