@@ -170,7 +170,8 @@ RSpec.describe 'Deadlocks' do
     expect(runs.map { |run| run.join(30) }).to all(be_truthy)
 
     expect(%w[dr-ab dr-ba].map { |iid| app.get_status(iid) }).to eq(%w[completed completed])
-    expect($dr_calls.values_at('dr-a', 'dr-b').sort).to eq([1, 2]), 'one attempt ran twice'
+    calls = $dr_calls.slice('dr-a', 'dr-b')
+    expect(calls.values.sort).to eq([1, 2]), "attempts per first channel: #{calls} (one restart expected)"
     expect($dr_retries).to eq(0)
     %w[dr-a dr-b].each do |channel|
       expect(storage.db[:channel_messages].where(channel: channel).order(:id).select_map(:data).map { JSON.parse(_1) })
