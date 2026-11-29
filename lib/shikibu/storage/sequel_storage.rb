@@ -8,6 +8,7 @@ require_relative 'cursor_ops'
 require_relative 'wait_ops'
 require_relative 'actor_ops'
 require_relative 'sqlite_ops'
+require_relative 'transaction_ops'
 
 module Shikibu
   module Storage
@@ -18,6 +19,7 @@ module Shikibu
       include ChannelWaitOps
       include ActorOps
       include SqliteOps
+      include TransactionOps
 
       attr_reader :db
       attr_accessor :notify_enabled
@@ -43,64 +45,6 @@ module Shikibu
 
       def close
         @db.disconnect
-      end
-
-      # ============================================
-      # Transaction Management
-      # ============================================
-
-      # Thread-local storage for transaction state
-      # Tracks nesting depth and post-commit callbacks
-      def transaction_state
-        Thread.current[:shikibu_tx_state] ||= { depth: 0, callbacks: [] }
-      end
-
-      # Register a callback to be executed after successful commit of the outermost transaction
-      # @param block [Proc] The callback to execute after commit
-      # @raise [RuntimeError] If called outside of a transaction
-      def register_post_commit_callback(&block)
-        raise 'Not in transaction' unless in_transaction?
-        # A raw Sequel transaction (not opened via #transaction) has no
-        # callback list of ours; defer to Sequel's own commit hook.
-        return @db.after_commit(&block) if transaction_state[:depth].zero?
-
-        transaction_state[:callbacks] << block
-      end
-
-      # Run block after the current transaction commits (dropped on
-      # rollback), or immediately when no transaction is open.
-      def after_commit(&)
-        return yield unless in_transaction?
-
-        register_post_commit_callback(&)
-      end
-
-      def transaction(&)
-        state = transaction_state
-        state[:depth] += 1
-        committed = false
-
-        begin
-          result = @db.transaction(&)
-          committed = true
-
-          # Execute callbacks only after successful commit of outermost transaction
-          if state[:depth] == 1
-            callbacks = state[:callbacks].dup
-            state[:callbacks].clear
-            callbacks.each(&:call)
-          end
-
-          result
-        ensure
-          state[:depth] -= 1
-          # Clear callbacks on rollback (when not committed) at outermost level
-          state[:callbacks].clear if state[:depth].zero? && !committed
-        end
-      end
-
-      def in_transaction?
-        @db.in_transaction?
       end
 
       # ============================================
