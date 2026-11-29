@@ -56,42 +56,34 @@ module Shikibu
           .delete
       end
 
+      # Monitors one transaction of the DOWN sweep consumes. Each DOWN takes
+      # the insert lock of its channel (ChannelLockOps), and PostgreSQL keeps
+      # advisory locks in a shared table of fixed size (max_locks_per_transaction
+      # x max_connections, 6400 by default): a sweep of thousands of watchers
+      # in one transaction would run out of it, and fail on every sweep after.
+      DOWN_SWEEP_BATCH = 100
+      # Transactions one sweep runs at most; the next sweep continues
+      DOWN_SWEEP_MAX_BATCHES = 100
+
       # Publish DOWN messages for monitored actors already in a terminal
-      # status (recurred is alive) and remove their monitor rows, then free the names of every
-      # terminated instance, monitored or not — all in one transaction
-      # (leader sweep, safe to run repeatedly). A monitor row is deleted
-      # before its DOWN is published and only the delete that removed it
-      # publishes, so overlapping sweeps emit each DOWN exactly once.
-      # Returns the number of notifications emitted.
+      # status (recurred is alive) and remove their monitor rows,
+      # DOWN_SWEEP_BATCH monitors per transaction, freeing the targets' names
+      # in the same transaction; then free the names of every terminated
+      # instance, monitored or not (leader sweep, safe to run repeatedly). A
+      # monitor row is deleted before its DOWN is published and only the
+      # delete that removed it publishes, so overlapping sweeps emit each
+      # DOWN exactly once. Returns the number of notifications emitted.
       def emit_actor_down_for_terminated
-        immediate_transaction do
-          rows = @db[:actor_monitors]
-                 .join(:workflow_instances, instance_id: :target_instance_id)
-                 .where(status: Status::TERMINAL)
-                 .select(
-                   Sequel[:actor_monitors][:id].as(:id),
-                   Sequel[:actor_monitors][:target_instance_id].as(:target_instance_id),
-                   Sequel[:actor_monitors][:channel].as(:channel),
-                   Sequel[:workflow_instances][:status].as(:status)
-                 ).all
-
-          now = current_timestamp
-          emitted = rows.count do |m|
-            next false unless @db[:actor_monitors].where(id: m[:id]).delete == 1
-
-            payload = JSON.generate('type' => 'DOWN', 'actor' => m[:target_instance_id],
-                                    'status' => m[:status])
-            @db[:channel_messages].insert(
-              channel: m[:channel], message_id: SecureRandom.uuid,
-              data_type: 'json', data: payload, published_at: now
-            )
-            true
-          end
-          # A recurred instance's lineage lives on: its names are not freed
-          terminated = @db[:workflow_instances].where(status: %w[completed failed cancelled]).select(:instance_id)
-          @db[:actor_names].where(instance_id: terminated).delete
-          emitted
+        emitted = 0
+        DOWN_SWEEP_MAX_BATCHES.times do
+          count, full = emit_actor_down_batch
+          emitted += count
+          break unless full
         end
+        # A recurred instance's lineage lives on: its names are not freed
+        terminated = @db[:workflow_instances].where(status: %w[completed failed cancelled]).select(:instance_id)
+        @db[:actor_names].where(instance_id: terminated).delete
+        emitted
       end
 
       # Persist a capability grant (secret stored only as a hash).
@@ -325,6 +317,49 @@ module Shikibu
       # cursor message.
       def channel_messages_after(channel, after_id)
         @db[:channel_messages].where(channel: channel).where { id > after_id }.order(:id).all
+      end
+
+      private
+
+      # Consume up to DOWN_SWEEP_BATCH monitors of terminated targets in one
+      # transaction, each with its DOWN. Returns the DOWNs emitted, and
+      # whether the batch was full (more may wait).
+      def emit_actor_down_batch
+        immediate_transaction do
+          # The oldest monitors first: overlapping sweeps take the monitors,
+          # and the channel locks after them, in the same order.
+          monitors = @db[:actor_monitors]
+                     .join(:workflow_instances, instance_id: :target_instance_id)
+                     .where(status: Status::TERMINAL)
+                     .order(Sequel[:actor_monitors][:id])
+                     .limit(DOWN_SWEEP_BATCH)
+                     .select(
+                       Sequel[:actor_monitors][:id].as(:id),
+                       Sequel[:actor_monitors][:target_instance_id].as(:target_instance_id),
+                       Sequel[:actor_monitors][:channel].as(:channel),
+                       Sequel[:workflow_instances][:status].as(:status)
+                     ).all
+
+          now = current_timestamp
+          emitted = monitors.count do |m|
+            next false unless @db[:actor_monitors].where(id: m[:id]).delete == 1
+
+            payload = JSON.generate('type' => 'DOWN', 'actor' => m[:target_instance_id],
+                                    'status' => m[:status])
+            insert_on_channel(m[:channel]) do
+              @db[:channel_messages].insert(channel: m[:channel], message_id: SecureRandom.uuid,
+                                            data_type: 'json', data: payload, published_at: now)
+            end
+            true
+          end
+          # A watcher that sees a DOWN finds the target's names free (a
+          # restarted child registers the name again): they are freed with
+          # the first batch that sends a DOWN for the target, and the status
+          # is absorbing.
+          targets = monitors.map { |m| m[:target_instance_id] }.uniq.sort
+          @db[:actor_names].where(instance_id: targets).delete unless targets.empty?
+          [emitted, monitors.size == DOWN_SWEEP_BATCH]
+        end
       end
     end
   end

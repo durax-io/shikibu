@@ -38,13 +38,20 @@ module Shikibu
         register_post_commit_callback(&)
       end
 
-      def transaction(&)
+      def transaction
         state = transaction_state
         state[:depth] += 1
         committed = false
 
         begin
-          result = @db.transaction(&)
+          result = @db.transaction do |conn|
+            value = yield(conn)
+            # A write conflict ended the transaction (#end_on_conflict): it
+            # ends with that error instead of committing
+            raise state[:conflict] if state[:conflict] && state[:depth] == 1
+
+            value
+          end
           committed = true
 
           # Execute callbacks only after successful commit of outermost transaction
@@ -55,10 +62,20 @@ module Shikibu
           end
 
           result
+        rescue StandardError => e
+          # A statement after the conflict failed (PostgreSQL refuses them):
+          # the conflict is the transaction's error
+          conflict = state[:conflict]
+          raise conflict if conflict && state[:depth] == 1 && !conflict.equal?(e)
+
+          raise
         ensure
           state[:depth] -= 1
-          # Clear callbacks on rollback (when not committed) at outermost level
-          state[:callbacks].clear if state[:depth].zero? && !committed
+          if state[:depth].zero?
+            # Clear callbacks on rollback (when not committed) at outermost level
+            state[:callbacks].clear unless committed
+            state.delete(:conflict)
+          end
         end
       end
 
@@ -107,8 +124,10 @@ module Shikibu
       #   committed since the snapshot.
       # - PostgreSQL and MySQL: the database chose the transaction as the
       #   victim of a deadlock (40P01, 1213) and aborted it (MySQL rolls it
-      #   back). Run again, the victim waits for the other one's commit
-      #   instead.
+      #   back). A transaction that publishes to two channels deadlocks with
+      #   one that publishes to them in the other order, on the channels'
+      #   insert locks (ChannelLockOps). Run again, the victim waits for the
+      #   other one's commit instead.
       def write_conflict?(error)
         wrapped = error.wrapped_exception if error.respond_to?(:wrapped_exception)
         [error, error.cause, wrapped].compact.any? { |e| busy_or_deadlock?(e) }
@@ -119,6 +138,26 @@ module Shikibu
         return true if defined?(PG::TRDeadlockDetected) && error.is_a?(PG::TRDeadlockDetected)
 
         defined?(Mysql2::Error) && error.is_a?(Mysql2::Error) && error.error_number == MYSQL_LOCK_DEADLOCK
+      end
+
+      # error, the error of a statement the kernel ran in the current
+      # transaction (opened by #transaction), may be a write conflict. The
+      # database has given the transaction up then: PostgreSQL aborted it,
+      # and MySQL rolled it back, after which a statement on its connection
+      # would commit on its own. The transaction ends with error instead of
+      # committing (#transaction), without its post-commit callbacks, and is
+      # rolled back however its block exits; on MySQL its later statements
+      # run in a new transaction, which that rollback ends. An activity
+      # attempt whose body went on without raising the error runs again in a
+      # new transaction, instead of recording a result for a transaction
+      # that is gone.
+      def end_on_conflict(error)
+        state = transaction_state
+        return unless state[:depth].positive? && state[:conflict].nil? && write_conflict?(error)
+
+        state[:conflict] = error
+        @db.run('BEGIN') if mysql?
+        @db.rollback_on_exit
       end
     end
   end

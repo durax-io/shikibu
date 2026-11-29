@@ -9,6 +9,7 @@ require_relative 'wait_ops'
 require_relative 'actor_ops'
 require_relative 'sqlite_ops'
 require_relative 'transaction_ops'
+require_relative 'channel_lock_ops'
 
 module Shikibu
   module Storage
@@ -20,6 +21,7 @@ module Shikibu
       include ActorOps
       include SqliteOps
       include TransactionOps
+      include ChannelLockOps
 
       attr_reader :db
       attr_accessor :notify_enabled

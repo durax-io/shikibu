@@ -13,6 +13,7 @@ $dr_calls = Hash.new(0)
 $dr_attempts = []
 $dr_retries = 0
 $dr_deadlock = nil
+$dr_holding = nil
 
 # Hooks object: records the attempts that start and counts retries
 class DrHooks
@@ -69,6 +70,26 @@ class DrStepWorkflow < Shikibu::Workflow
   end
 end
 
+# Publishes to two channels, first and then second, in one activity. Its
+# first attempt waits after the first publish until the other instance holds
+# its own first channel.
+class DrOppositeOrderWorkflow < Shikibu::Workflow
+  workflow_name 'dr_opposite_order'
+
+  def execute(first:, second:)
+    activity(:publish_both, retry_policy: DR_RETRIES) do
+      $dr_calls[first] += 1
+      publish first, ctx.instance_id
+      if $dr_calls[first] == 1
+        $dr_holding[first] << true
+        $dr_holding[second].pop(timeout: 10)
+      end
+      publish second, ctx.instance_id
+      :ok
+    end
+  end
+end
+
 RSpec.describe 'Deadlocks' do
   let(:app) do
     Shikibu::App.new(database_url: TestDatabase.url, service_name: 'deadlock-restart', auto_migrate: true,
@@ -81,7 +102,7 @@ RSpec.describe 'Deadlocks' do
     $dr_calls = Hash.new(0)
     $dr_attempts = []
     $dr_retries = 0
-    [DrRestartWorkflow, DrAlwaysWorkflow, DrStepWorkflow].each { |w| app.register(w) }
+    [DrRestartWorkflow, DrAlwaysWorkflow, DrStepWorkflow, DrOppositeOrderWorkflow].each { |w| app.register(w) }
   end
 
   after do
@@ -133,6 +154,27 @@ RSpec.describe 'Deadlocks' do
         expect(app.get_status('dr-step')).to eq('completed')
         expect(storage.db[:channel_messages].where(channel: 'dr-step').count).to eq(1)
       end
+    end
+  end
+
+  # Two activities that publish to two channels in opposite orders deadlock
+  # on the channels' insert locks (ChannelLockOps). The database aborts one;
+  # its attempt runs again, waits for the other one's commit, and completes.
+  it 'restart the attempt that a real deadlock between two activities aborted' do
+    skip 'PostgreSQL and MySQL only: SQLite has one writer' if storage.db.database_type == :sqlite
+
+    $dr_holding = { 'dr-a' => Queue.new, 'dr-b' => Queue.new }
+    runs = { 'dr-ab' => %w[dr-a dr-b], 'dr-ba' => %w[dr-b dr-a] }.map do |instance_id, (first, second)|
+      Thread.new { app.start_workflow(DrOppositeOrderWorkflow, instance_id: instance_id, first: first, second: second) }
+    end
+    expect(runs.map { |run| run.join(30) }).to all(be_truthy)
+
+    expect(%w[dr-ab dr-ba].map { |iid| app.get_status(iid) }).to eq(%w[completed completed])
+    expect($dr_calls.values_at('dr-a', 'dr-b').sort).to eq([1, 2]), 'one attempt ran twice'
+    expect($dr_retries).to eq(0)
+    %w[dr-a dr-b].each do |channel|
+      expect(storage.db[:channel_messages].where(channel: channel).order(:id).select_map(:data).map { JSON.parse(_1) })
+        .to contain_exactly('dr-ab', 'dr-ba')
     end
   end
 end

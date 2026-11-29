@@ -115,14 +115,17 @@ module Shikibu
         end_channel_wait(instance_id: instance_id, channel: channel)
       end
 
-      # Cleanup old channel messages older than retention_days
+      # Cleanup old channel messages older than retention_days, and on MySQL
+      # the insert lock rows of channels left without a message
       # @param retention_days [Integer] Number of days to retain messages
       # @return [Integer] Number of deleted messages
       def cleanup_old_channel_messages(retention_days:)
         cutoff_time = current_timestamp - (retention_days * 24 * 60 * 60)
-        @db[:channel_messages]
-          .where { published_at < cutoff_time }
-          .delete
+        deleted = @db[:channel_messages]
+                  .where { published_at < cutoff_time }
+                  .delete
+        cleanup_channel_locks if mysql?
+        deleted
       end
 
       def get_next_competing_message(channel, instance_id)
@@ -160,31 +163,20 @@ module Shikibu
 
       # Data that is bytes (a String in the binary encoding) is stored as a
       # binary message, which every runtime receives as bytes (SEMANTICS §3);
-      # other data as JSON.
+      # other data as JSON. The insert takes the channel's insert lock
+      # (ChannelLockOps).
       def publish_message(channel:, data:, metadata: nil, data_type: DataType::JSON)
         message_id = SecureRandom.uuid
         data_type = DataType::BINARY if MessageData.bytes?(data)
-
+        row = { channel: channel, message_id: message_id, data_type: data_type,
+                metadata: metadata ? serialize_json(metadata) : nil, published_at: current_timestamp }
         if data_type == DataType::BINARY
-          @db[:channel_messages].insert(
-            channel: channel,
-            message_id: message_id,
-            data_type: data_type,
-            data_binary: Sequel.blob(data),
-            metadata: metadata ? serialize_json(metadata) : nil,
-            published_at: current_timestamp
-          )
+          row[:data_binary] = Sequel.blob(data)
         else
-          @db[:channel_messages].insert(
-            channel: channel,
-            message_id: message_id,
-            data_type: data_type,
-            # No data is JSON null: a JSON message always has its data.
-            data: JSON.generate(data),
-            metadata: metadata ? serialize_json(metadata) : nil,
-            published_at: current_timestamp
-          )
+          # No data is JSON null: a JSON message always has its data.
+          row[:data] = JSON.generate(data)
         end
+        insert_on_channel(channel) { @db[:channel_messages].insert(row) }
 
         # Send NOTIFY for new message (deferred if in transaction)
         notify_payload = { ch: channel, msg_id: message_id }

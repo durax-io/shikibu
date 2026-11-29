@@ -74,6 +74,34 @@ RSpec.describe 'Actor registry' do
     expect(storage.whereis_actor('lonely')).to be_nil
   end
 
+  # Each DOWN takes the insert lock of its channel, which PostgreSQL keeps in
+  # a shared table of fixed size until the transaction ends: the sweep runs
+  # in transactions of 100 monitors, and frees the target's names with the
+  # first of its DOWNs.
+  it 'sweeps monitors in transactions of 100, freeing the target names with its DOWNs' do
+    storage.register_actor_name('batched', other_iid)
+    watchers = Array.new(201) { |i| "#{iid}-w#{i}" }
+    watchers.each do |watcher|
+      storage.create_instance(instance_id: watcher, workflow_name: 'wf', source_hash: 'h1',
+                              owner_service: 'test', input_data: {})
+      storage.monitor_actor(watcher, other_iid, "down:#{watcher}")
+    end
+    storage.update_instance_status(other_iid, 'failed')
+    transactions = 0
+    allow(storage).to receive(:immediate_transaction).and_wrap_original do |original, *args, &block|
+      transactions += 1
+      original.call(*args, &block)
+    end
+
+    expect(storage.emit_actor_down_for_terminated).to eq(201)
+    expect(transactions).to eq(3)
+    downs = storage.db[:channel_messages].where(Sequel.like(:channel, "down:#{iid}-w%"))
+    expect(downs.select(:channel).distinct.count).to eq(201)
+    expect(storage.db[:actor_monitors].count).to eq(0)
+    expect(storage.whereis_actor('batched')).to be_nil
+    expect(storage.emit_actor_down_for_terminated).to eq(0)
+  end
+
   it 'registration is idempotent for the holder and refuses another without aborting a transaction' do
     storage.register_actor_name('svc', iid)
     storage.register_actor_name('svc', iid)
