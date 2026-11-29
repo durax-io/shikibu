@@ -2,6 +2,8 @@
 
 require 'net/http'
 require 'json'
+require 'time'
+require_relative '../media_type'
 
 module Shikibu
   module Outbox
@@ -21,6 +23,8 @@ module Shikibu
     #   relayer.stop
     #
     class Relayer
+      include Shikibu::MediaType
+
       DEFAULT_POLL_INTERVAL = 1.0
       DEFAULT_MAX_RETRIES = 3
       DEFAULT_BATCH_SIZE = 10
@@ -153,24 +157,70 @@ module Shikibu
         request = Net::HTTP::Post.new(path)
         request['Content-Type'] = 'application/cloudevents+json'
 
+        content_type = outbox_content_type(event)
         cloud_event = {
           specversion: '1.0',
           id: event[:event_id],
           type: event[:event_type],
           source: event[:event_source],
-          datacontenttype: event[:content_type] || 'application/json',
-          time: format_time(event[:created_at]),
-          data: event[:event_data]
+          datacontenttype: content_type,
+          time: format_time(event[:created_at])
         }
+        if binary_outbox_event?(event)
+          cloud_event[:data_base64] = [event[:data].to_s].pack('m0')
+        else
+          cloud_event[:data] = outbox_json_data(event[:data], content_type)
+        end
 
         request.body = cloud_event.to_json
         http.request(request)
       end
 
-      def format_time(time)
-        return time.iso8601 if time.respond_to?(:iso8601)
+      # A row's content type, or the default of its kind when the row has
+      # none (older rows, or rows another runtime wrote).
+      def outbox_content_type(event)
+        content_type = event[:content_type].to_s
+        return content_type unless content_type.empty?
 
+        binary_outbox_event?(event) ? 'application/octet-stream' : 'application/json'
+      end
+
+      # Every row whose data_type is not exactly binary is a JSON row
+      # (romancy wrote an empty data_type before v0.9.1).
+      def binary_outbox_event?(event)
+        event[:data_type] == DataType::BINARY
+      end
+
+      # The data member of a structured CloudEvent, in the form the ingress
+      # reads back as it was written (SEMANTICS §3d): the JSON value for a
+      # JSON media type; otherwise a JSON string as its text and any other
+      # JSON value as its JSON text.
+      def outbox_json_data(data, content_type)
+        media_type = media_type_of(content_type)
+        return data if json_media_type?(media_type)
+        return data if data.is_a?(String)
+
+        JSON.generate(data)
+      end
+
+      # RFC 3339 UTC. SQLite reads its TEXT timestamps back as strings whose
+      # wall clock is already UTC; a string without a zone is therefore
+      # parsed as UTC, while an explicit zone is honored.
+      def format_time(time)
+        time = time_in_utc(time)
+        time.usec.zero? ? time.iso8601 : time.iso8601(6)
+      rescue ArgumentError, TypeError
         time.to_s
+      end
+
+      def time_in_utc(time)
+        unless time.is_a?(Time)
+          text = time.to_s
+          text = "#{text} UTC" unless text.match?(/(?:z|[+-]\d{2}:?\d{2})\s*\z/i)
+          time = Time.parse(text)
+        end
+
+        time.getutc
       end
 
       def expired?(event)
@@ -179,7 +229,7 @@ module Shikibu
         created_at = event[:created_at]
         return false unless created_at
 
-        age_hours = (Time.now - created_at) / 3600.0
+        age_hours = (Time.now.utc - time_in_utc(created_at)) / 3600.0
         age_hours > @max_age_hours
       end
 

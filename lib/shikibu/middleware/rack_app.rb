@@ -2,6 +2,7 @@
 
 require 'rack'
 require 'json'
+require_relative '../media_type'
 
 module Shikibu
   module Middleware
@@ -25,6 +26,8 @@ module Shikibu
     #   config.middleware.use Shikibu::Middleware::RackApp
     #
     class RackApp
+      include Shikibu::MediaType
+
       CONTENT_TYPE_JSON = 'application/json'
       CONTENT_TYPE_CLOUDEVENTS = 'application/cloudevents+json'
       CONTENT_TYPE_CLOUDEVENTS_BATCH = 'application/cloudevents-batch+json'
@@ -256,17 +259,6 @@ module Shikibu
         encoded.unpack1('m0')
       rescue ArgumentError
         raise UnreadableEvent, 'data_base64 is not base64'
-      end
-
-      # A media type: a content type without its parameters, lowercased; nil
-      # for none.
-      def media_type_of(content_type)
-        media_type = content_type.to_s.split(';', 2).first.to_s.strip.downcase
-        media_type.empty? ? nil : media_type
-      end
-
-      def json_media_type?(media_type)
-        media_type.end_with?('/json', '+json')
       end
 
       # The metadata of the channel message that stores an event: its

@@ -180,9 +180,18 @@ module Shikibu
           interruptible_sleep(5)
         end
       end
+    ensure
+      # Hand the lease back on a graceful stop whether or not @is_leader
+      # still says this worker leads; the release matches only this worker's
+      # own id, so it cannot take another leader's lock away.
+      release_leader_lock
+    end
 
-      # Release lock on shutdown
-      storage.release_system_lock('shikibu_leader', worker_id) if @is_leader
+    # Release the leader lease, logging rather than raising during shutdown.
+    def release_leader_lock
+      storage.release_system_lock('shikibu_leader', worker_id)
+    rescue StandardError => e
+      log_error('leader_lock_release', e)
     end
 
     def start_leader_tasks

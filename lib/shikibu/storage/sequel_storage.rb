@@ -603,28 +603,28 @@ module Shikibu
       # Outbox
       # ============================================
 
-      def add_outbox_event(event_id:, event_type:, event_source:, event_data:, data_type: DataType::JSON)
+      def add_outbox_event(event_id:, event_type:, event_source:, event_data:, data_type: nil, content_type: nil)
+        # Bytes are a String in the binary encoding, as on a channel
+        # (SEMANTICS §3); every other value is JSON.
+        data_type ||= MessageData.bytes?(event_data) ? DataType::BINARY : DataType::JSON
+        content_type ||= data_type == DataType::BINARY ? 'application/octet-stream' : 'application/json'
+
+        row = {
+          event_id: event_id,
+          event_type: event_type,
+          event_source: event_source,
+          data_type: data_type,
+          content_type: content_type,
+          status: OutboxStatus::PENDING,
+          created_at: current_timestamp
+        }
         if data_type == DataType::BINARY
-          @db[:outbox_events].insert(
-            event_id: event_id,
-            event_type: event_type,
-            event_source: event_source,
-            data_type: data_type,
-            event_data_binary: Sequel.blob(event_data),
-            status: OutboxStatus::PENDING,
-            created_at: current_timestamp
-          )
+          row[:event_data_binary] = Sequel.blob(event_data)
         else
-          @db[:outbox_events].insert(
-            event_id: event_id,
-            event_type: event_type,
-            event_source: event_source,
-            data_type: data_type,
-            event_data: serialize_json(event_data),
-            status: OutboxStatus::PENDING,
-            created_at: current_timestamp
-          )
+          # JSON null is the JSON text null, not SQL NULL: a JSON row always has its data.
+          row[:event_data] = JSON.generate(event_data)
         end
+        @db[:outbox_events].insert(row)
 
         # Send NOTIFY for new outbox event (deferred if in transaction)
         notify_payload = { evt_id: event_id, evt_type: event_type }
@@ -948,7 +948,7 @@ module Shikibu
 
       def deserialize_outbox_event(row)
         data = if row[:data_type] == DataType::BINARY
-                 row[:event_data_binary]
+                 row[:event_data_binary].to_s.b
                else
                  parse_json(row[:event_data])
                end
@@ -958,6 +958,7 @@ module Shikibu
           event_type: row[:event_type],
           event_source: row[:event_source],
           data_type: row[:data_type],
+          content_type: row[:content_type],
           data: data,
           status: row[:status],
           retry_count: row[:retry_count],

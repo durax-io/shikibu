@@ -50,19 +50,20 @@ A background relayer then reads pending events and publishes them to the configu
 Enable the outbox relayer in your Shikibu configuration:
 
 ```ruby
-Shikibu.configure do |config|
-  config.database_url = 'postgres://...'
-  config.service_name = 'order-service'
+app = Shikibu::App.new(
+  database_url: 'postgres://...',
+  service_name: 'order-service',
+  auto_migrate: true,
 
   # Enable outbox relayer
-  config.outbox_enabled = true
-  config.broker_url = 'http://broker-ingress.default.svc.cluster.local'
+  outbox_enabled: true,
+  broker_url: 'http://broker-ingress.default.svc.cluster.local',
 
   # Optional settings
-  config.outbox_poll_interval = 1.0   # Polling interval in seconds (default: 1.0)
-  config.outbox_max_retries = 3       # Max retry attempts before marking invalid (default: 3)
-  config.outbox_max_age_hours = 24    # Max age before expiration (optional)
-end
+  outbox_poll_interval: 1.0,   # Polling interval in seconds (default: 1.0)
+  outbox_max_retries: 3,       # Max retry attempts before marking invalid (default: 3)
+  outbox_max_age_hours: 24     # Max age before expiration (optional)
+)
 ```
 
 ## Adding Events to Outbox
@@ -79,7 +80,7 @@ class OrderWorkflow < Shikibu::Workflow
       order = OrderService.process(order_id, amount)
 
       # Add event to outbox (within same transaction)
-      context.storage.add_outbox_event(
+      ctx.storage.add_outbox_event(
         event_id: "order-created-#{order_id}",
         event_type: 'order.created',
         event_source: 'order-service',
@@ -94,9 +95,48 @@ class OrderWorkflow < Shikibu::Workflow
 end
 ```
 
+### Data and content type
+
+A Ruby String in the binary encoding (`Encoding::ASCII_8BIT`) is stored as bytes. Any other value is stored as JSON:
+
+| `event_data` | Stored `data_type` | Default `content_type` |
+|--------------|--------------------|------------------------|
+| Any value other than a binary-encoded String | `json` | `application/json` |
+| A String in `Encoding::ASCII_8BIT` | `binary` | `application/octet-stream` |
+
+Pass `content_type:` to override the default:
+
+```ruby
+ctx.storage.add_outbox_event(
+  event_id: "order-created-#{order_id}",
+  event_type: 'order.created',
+  event_source: 'order-service',
+  event_data: { order_id: order_id },
+  content_type: 'application/vnd.example.order+json'
+)
+```
+
+For bytes, store the binary-encoded String and either omit `content_type` for `application/octet-stream` or pass the media type of the bytes:
+
+```ruby
+payload = File.binread('receipt.png')
+
+ctx.storage.add_outbox_event(
+  event_id: "receipt-uploaded-#{order_id}",
+  event_type: 'receipt.uploaded',
+  event_source: 'order-service',
+  event_data: payload,
+  content_type: 'image/png'
+)
+```
+
+An explicit `data_type: Shikibu::DataType::BINARY` treats a String as bytes even when it is not binary-encoded. An explicit `data_type: Shikibu::DataType::JSON` serializes the value as JSON.
+
 ## CloudEvents Format
 
-Events are published as CloudEvents (v1.0) with the following structure:
+The relayer posts a structured CloudEvent (v1.0) with Content-Type `application/cloudevents+json`. `time` is the row's `created_at` in RFC 3339 UTC, and `datacontenttype` is the row's `content_type`.
+
+JSON data with a JSON media type (`*/json` or `*/*+json`) is sent as its JSON value:
 
 ```json
 {
@@ -113,6 +153,22 @@ Events are published as CloudEvents (v1.0) with the following structure:
   }
 }
 ```
+
+Bytes are sent as strict base64 in `data_base64`:
+
+```json
+{
+  "specversion": "1.0",
+  "id": "receipt-uploaded-123",
+  "type": "receipt.uploaded",
+  "source": "order-service",
+  "datacontenttype": "image/png",
+  "time": "2024-01-15T10:30:00Z",
+  "data_base64": "iVBORw0KGgo="
+}
+```
+
+With a media type that is not JSON, a JSON string is sent as that string, and any other JSON value is sent as its JSON text. For example, `{ "a": 1 }` with `content_type: 'text/plain'` is sent as `"data": "{\"a\":1}"`; a CloudEvents ingress reads it back as the string `{"a":1}`.
 
 ## Event Status Lifecycle
 

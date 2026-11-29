@@ -55,30 +55,35 @@ RSpec.describe Shikibu::Outbox::Relayer do
         event_id: 'evt-456',
         event_type: 'user.registered',
         event_source: 'user-service',
-        event_data: { user_id: 'u-789' },
+        data_type: Shikibu::DataType::JSON,
+        data: { user_id: 'u-789' },
         content_type: 'application/json',
-        created_at: Time.now,
+        created_at: Time.now.utc,
         retry_count: 0
       }
     end
 
     it 'builds correct CloudEvent JSON' do
-      # Test the CloudEvent format structure
-      cloud_event_body = {
-        specversion: '1.0',
-        id: event[:event_id],
-        type: event[:event_type],
-        source: event[:event_source],
-        datacontenttype: event[:content_type] || 'application/json',
-        time: event[:created_at].iso8601,
-        data: event[:event_data]
-      }
+      captured = nil
+      http = instance_double(Net::HTTP)
+      allow(Net::HTTP).to receive(:new).and_return(http)
+      allow(http).to receive(:use_ssl=)
+      allow(http).to receive(:open_timeout=)
+      allow(http).to receive(:read_timeout=)
+      allow(http).to receive(:request) do |request|
+        captured = request
+        Net::HTTPOK.new('1.1', '200', 'OK')
+      end
 
-      expect(cloud_event_body[:specversion]).to eq('1.0')
-      expect(cloud_event_body[:id]).to eq('evt-456')
-      expect(cloud_event_body[:type]).to eq('user.registered')
-      expect(cloud_event_body[:source]).to eq('user-service')
-      expect(cloud_event_body[:data]).to eq({ user_id: 'u-789' })
+      relayer.send(:send_cloud_event, event)
+      body = JSON.parse(captured.body)
+
+      expect(body['specversion']).to eq('1.0')
+      expect(body['id']).to eq('evt-456')
+      expect(body['type']).to eq('user.registered')
+      expect(body['source']).to eq('user-service')
+      expect(body['datacontenttype']).to eq('application/json')
+      expect(body['data']).to eq('user_id' => 'u-789')
     end
   end
 
@@ -97,7 +102,7 @@ RSpec.describe Shikibu::Outbox::Relayer do
         event_id: 'evt-old',
         event_type: 'order.created',
         event_source: 'order-service',
-        event_data: {},
+        data: {},
         created_at: Time.now - (25 * 3600), # 25 hours ago
         retry_count: 0
       }
@@ -112,7 +117,7 @@ RSpec.describe Shikibu::Outbox::Relayer do
         event_id: 'evt-recent',
         event_type: 'order.created',
         event_source: 'order-service',
-        event_data: {},
+        data: {},
         created_at: Time.now - (2 * 3600), # 2 hours ago
         retry_count: 0
       }
@@ -152,7 +157,7 @@ RSpec.describe Shikibu::Outbox::Relayer do
         event_id: 'evt-maxed',
         event_type: 'order.created',
         event_source: 'order-service',
-        event_data: {},
+        data: {},
         created_at: Time.now,
         retry_count: 3 # equals max_retries
       }
