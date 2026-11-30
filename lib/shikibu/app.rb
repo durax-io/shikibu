@@ -521,9 +521,14 @@ module Shikibu
     end
 
     # Wake the subscribers waiting on a channel after an application-level
-    # publish commits, as a publish from workflow code does.
+    # publish commits, as a publish from workflow code does, and this
+    # process's resumption loop when one of them was delivered to (its next
+    # poll can be a minute away on an idle worker; NOTIFY wakes it on
+    # PostgreSQL only).
     def wake_waiting_subscribers(channel, message_id)
-      Channels.send(:wake_waiting_subscribers, storage, channel, message_id, worker_id: @worker_id)
+      delivered = Channels.send(:wake_waiting_subscribers, storage, channel, message_id, worker_id: @worker_id)
+      wake_resumption if delivered
+      delivered
     end
 
     # Deliver a targeted event on the target's direct channel. A target that
@@ -537,8 +542,9 @@ module Shikibu
         message_id: message_id,
         worker_id: @worker_id
       )
-      delivered || @storage.resume_wait_on_channel_alone(instance_id: instance_id, channel: event_type,
-                                                         worker_id: @worker_id)
+      resumed = delivered || @storage.resume_wait_on_channel_alone(instance_id: instance_id, channel: event_type,
+                                                                   worker_id: @worker_id)
+      wake_resumption if resumed
       delivered
     rescue StandardError => e
       warn "[Shikibu::App] Error delivering message #{message_id} of #{channel} to #{instance_id}: " \

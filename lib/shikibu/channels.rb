@@ -309,7 +309,8 @@ module Shikibu
 
         # Waiting subscribers are woken only after the publish commits
         ctx.storage.after_commit do
-          wake_waiting_subscribers(ctx.storage, channel, message_id, worker_id: ctx.worker_id)
+          delivered = wake_waiting_subscribers(ctx.storage, channel, message_id, worker_id: ctx.worker_id)
+          ctx.app&.wake_resumption if delivered
         end
 
         # Call hook
@@ -346,8 +347,9 @@ module Shikibu
         )
 
         ctx.storage.after_commit do
-          wake_waiting_subscribers(ctx.storage, direct_channel, message_id,
-                                   worker_id: ctx.worker_id, target_instance_id: target_instance_id)
+          delivered = wake_waiting_subscribers(ctx.storage, direct_channel, message_id,
+                                               worker_id: ctx.worker_id, target_instance_id: target_instance_id)
+          ctx.app&.wake_resumption if delivered
         end
 
         message_id
@@ -397,17 +399,15 @@ module Shikibu
     class << self
       private
 
+      # Truthy when an instance was delivered to: the caller wakes the
+      # resumption loop, which otherwise takes it at its next poll.
       def wake_waiting_subscribers(storage, channel, message_id, worker_id:, target_instance_id: nil)
         if target_instance_id
-          storage.deliver_channel_message(
-            instance_id: target_instance_id,
-            channel: channel,
-            message_id: message_id,
-            worker_id: worker_id
-          )
-          return
+          return storage.deliver_channel_message(instance_id: target_instance_id, channel: channel,
+                                                 message_id: message_id, worker_id: worker_id)
         end
 
+        delivered_any = false
         storage.find_waiting_subscriptions(channel: channel).each do |sub|
           delivered = storage.deliver_channel_message(
             instance_id: sub[:instance_id],
@@ -415,8 +415,10 @@ module Shikibu
             message_id: message_id,
             worker_id: worker_id
           )
+          delivered_any ||= delivered
           break if delivered && sub[:mode] == ChannelMode::COMPETING
         end
+        delivered_any
       rescue StandardError => e
         # Best-effort wake-up after commit: the worker's delivery poll and
         # the requeue sweep still pick the message up.
