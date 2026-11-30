@@ -291,27 +291,48 @@ module Shikibu
                   updated_at: current_timestamp)
       end
 
-      # Atomically claim the oldest open task on channel for claimant.
-      # Returns the task row or nil when no open task exists.
+      # Atomically claim the oldest open task on channel for claimant, in
+      # (created_at, id) order. Returns the task row, or nil when no open task
+      # can be claimed now; on PostgreSQL and MySQL, open tasks whose rows are
+      # held by claims still in progress are skipped.
+      #
+      # The pick, the conditional update and the task_claimed notice are one
+      # transaction. A caller's transaction (a workflow step's, for instance)
+      # is joined, so on PostgreSQL and MySQL the pick's FOR UPDATE SKIP LOCKED
+      # row lock holds until that transaction commits; without one the claim
+      # commits a transaction of its own (immediate on SQLite: it reads, then
+      # writes). A 0-row update means another claim committed the candidate
+      # first, so the pick runs again until it either claims a task or finds
+      # none.
       def claim_task(channel, claimant)
-        3.times do
-          candidate = @db[:actor_tasks].where(channel: channel, state: 'open')
-                                       .order(:created_at).limit(1).first
-          return nil if candidate.nil?
+        loop do
+          outcome, task = immediate_transaction do
+            dataset = @db[:actor_tasks].where(channel: channel, state: 'open')
+                                       .order(:created_at, :id).limit(1)
+            dataset = dataset.for_update.skip_locked if supports_skip_locked?
+            candidate = dataset.first
 
-          n = @db[:actor_tasks].where(id: candidate[:id], state: 'open')
-                               .update(state: 'claimed', claimed_by: claimant,
-                                       claimed_at: current_timestamp,
-                                       attempts: Sequel[:attempts] + 1,
-                                       updated_at: current_timestamp)
-          next if n.zero? # lost the race to another claimant — retry
-
-          publish_message(channel: "#{channel}:tasks",
-                          data: { type: 'task_claimed', task_id: candidate[:id],
-                                  claimed_by: claimant })
-          return @db[:actor_tasks].where(id: candidate[:id]).first
+            if candidate.nil?
+              [:empty, nil]
+            else
+              n = @db[:actor_tasks].where(id: candidate[:id], state: 'open')
+                                   .update(state: 'claimed', claimed_by: claimant,
+                                           claimed_at: current_timestamp,
+                                           attempts: Sequel[:attempts] + 1,
+                                           updated_at: current_timestamp)
+              if n.zero?
+                [:lost, nil]
+              else
+                publish_message(channel: "#{channel}:tasks",
+                                data: { type: 'task_claimed', task_id: candidate[:id],
+                                        claimed_by: claimant })
+                [:claimed, @db[:actor_tasks].where(id: candidate[:id]).first]
+              end
+            end
+          end
+          return nil if outcome == :empty
+          return task if outcome == :claimed
         end
-        nil
       end
 
       # Mark a claimed task done/failed. Only the claimant may transition —

@@ -46,8 +46,12 @@ module Shikibu
       end
     end
 
-    # Atomically claim the oldest open task on channel for this instance.
-    # Returns the task row (hash) or nil.
+    # Atomically claim the oldest open task on channel for this instance, in
+    # (created_at, id) order. Returns the task row (hash), or nil when no open
+    # task can be claimed now. On PostgreSQL and MySQL an open task held by a
+    # claim still in progress is skipped. From workflow code this is one
+    # recorded step: the claim and its history record commit together, and a
+    # replay returns the recorded outcome instead of claiming again.
     def claim_task(ctx, channel)
       Shikibu.deterministic_step(ctx, "claim_task:#{channel}") do
         ctx.storage.claim_task(channel, ctx.instance_id)

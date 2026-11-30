@@ -418,7 +418,7 @@ Called from workflow code, `publish` and `send_to` are recorded steps: a replay 
 Workflows double as actors of a kernel shared with Romancy and Edda (same schema, same semantics):
 
 - **`Shikibu::Actors`**: `register_name`, `unregister_name`, `whereis`, `monitor`, `unmonitor`, `issue_capability`, `check_capability`, `revoke_capability`
-- **`Shikibu::Tasks`**: `post_task`, `claim_task`, `complete_task`, `fail_task`, `list_tasks`, `wait_task`, `wait_any_task`, `read_channel_since`, `read_channel_after`
+- **`Shikibu::Tasks`**: `post_task`, `claim_task`, `complete_task`, `fail_task`, `list_tasks`, `wait_task`, `wait_any_task`, `read_channel_since`, `read_channel_after`. `claim_task` returns nil when no open task can be claimed now; on PostgreSQL and MySQL, tasks held by claims still in progress are skipped
 - **`Shikibu::FS`** (inside activities only): `read`, `write`, `list`, `delete`
 - **`Shikibu::Blobs`**: `store_payload`, `load_payload`, `stat_payload`
 - **`Shikibu::Supervisor`** (`require 'shikibu/supervisor'`): `define`, `ChildSpec`, strategies `ONE_FOR_ONE` / `ONE_FOR_ALL` / `REST_FOR_ONE`, restart modes `PERMANENT` / `TRANSIENT` / `TEMPORARY`. A child written for Romancy or Edda sets `framework: 'go'` or `framework: 'python'` on its `ChildSpec`: each runtime runs only the instances of its own framework. Without `input:`, a Go child gets `null` and a Ruby or Python child `{}`
