@@ -24,7 +24,8 @@ module Shikibu
   class App
     attr_reader :storage, :worker_id, :service_name, :hooks, :message_retention_days,
                 :outbox_enabled, :broker_url, :outbox_poll_interval, :outbox_max_retries, :outbox_max_age_hours,
-                :capability_key
+                :capability_key, :workflow_poll_interval, :message_check_interval, :timer_check_interval,
+                :stale_lock_interval
 
     # Create a new Shikibu application
     # @param database_url [String] Database connection URL
@@ -38,13 +39,18 @@ module Shikibu
     # @param outbox_poll_interval [Float] Outbox polling interval in seconds (default: 1.0)
     # @param outbox_max_retries [Integer] Max retries for outbox events (default: 3)
     # @param outbox_max_age_hours [Float, nil] Max age for outbox events in hours (default: nil)
+    # rubocop:disable Metrics/ParameterLists
     # @param capability_key [String, nil] Key deriving capability secrets (HMAC-SHA256), so issued
     #   tokens stay out of workflow history. Falls back to a non-empty ENV['DURAX_CAPABILITY_KEY'].
     #   Keep it the same on every worker while instances that issued capabilities are alive.
     def initialize(database_url:, service_name: 'shikibu', auto_migrate: false, hooks: nil,
                    use_listen_notify: nil, message_retention_days: 7,
                    outbox_enabled: false, broker_url: nil, outbox_poll_interval: 1.0,
-                   outbox_max_retries: 3, outbox_max_age_hours: nil, capability_key: nil)
+                   outbox_max_retries: 3, outbox_max_age_hours: nil, capability_key: nil,
+                   workflow_poll_interval: Worker::WORKFLOW_POLL_INTERVAL,
+                   message_check_interval: Worker::MESSAGE_CHECK_INTERVAL,
+                   timer_check_interval: Worker::TIMER_CHECK_INTERVAL,
+                   stale_lock_interval: Worker::STALE_LOCK_INTERVAL)
       @database_url = database_url
       @service_name = service_name
       @auto_migrate = auto_migrate
@@ -57,11 +63,19 @@ module Shikibu
       @outbox_max_retries = outbox_max_retries
       @outbox_max_age_hours = outbox_max_age_hours
       @capability_key = [capability_key, ENV.fetch('DURAX_CAPABILITY_KEY', nil)].find { |key| !key.to_s.empty? }
+      @workflow_poll_interval = workflow_poll_interval
+      @message_check_interval = message_check_interval
+      @timer_check_interval = timer_check_interval
+      @stale_lock_interval = stale_lock_interval
       @worker_id = Locking.generate_worker_id(service_name)
       @registered_workflows = {}
       @running = false
       @worker = nil
       @notify_listener = nil
+      @linked_cancel_shutdown = false
+      @linked_cancel_threads = []
+      @linked_cancel_retry_ids = Set.new
+      @linked_cancel_threads_mutex = Mutex.new
 
       # Validate outbox configuration
       raise ArgumentError, 'broker_url is required when outbox_enabled is true' if @outbox_enabled && @broker_url.nil?
@@ -77,9 +91,14 @@ module Shikibu
         storage: @storage,
         worker_id: @worker_id,
         hooks: @hooks,
-        capability_key: @capability_key
+        capability_key: @capability_key,
+        app: self
       )
+      # The built-in schedule workflow is available on every app, including
+      # after test or application code cleared the process-wide registry.
+      Schedules.register_workflow!(self)
     end
+    # rubocop:enable Metrics/ParameterLists
 
     # Check if outbox relayer is enabled
     def outbox_enabled?
@@ -113,6 +132,7 @@ module Shikibu
 
     # Gracefully shutdown the application
     def shutdown
+      @linked_cancel_shutdown = true
       return unless @running
 
       @running = false
@@ -216,16 +236,37 @@ module Shikibu
       instance[:status]
     end
 
-    # Cancel a workflow
+    # Cancel a workflow. The app-level cancel is synchronous: while the
+    # instance is unlocked it takes the run lock, runs its registered
+    # compensations, and only then commits the terminal cancellation. A run
+    # holding the lock cannot be cancelled yet.
     # @param instance_id [String] Instance ID
     # @param reason [String, nil] Cancellation reason
+    # @return [Boolean] true when this call cancelled the instance
     def cancel_workflow(instance_id, reason: nil) # rubocop:disable Lint/UnusedMethodArgument
       instance = @storage.get_instance(instance_id)
       raise WorkflowNotFoundError, instance_id unless instance
+      return false if Status::TERMINAL.include?(instance[:status])
+      raise WorkflowNotCancellableError.new(instance_id, instance[:status]) if instance[:status] == Status::COMPENSATING
+      unless Status::CANCELLABLE.include?(instance[:status])
+        raise WorkflowNotCancellableError.new(instance_id, instance[:status])
+      end
 
-      # Atomically cancels only a non-terminal instance and drops its timers
-      # and subscriptions so nothing can resume it afterwards.
-      @storage.cancel_instance(instance_id)
+      lock_id = "#{@worker_id}#cancel-#{SecureRandom.hex(8)}"
+      raise WorkflowLockedError, instance_id unless @storage.try_acquire_lock(instance_id, lock_id)
+
+      cancelled = false
+      begin
+        # CANCELLABLE includes recurred. A recurred iteration has no
+        # compensation rows, so this is normally just the terminal write.
+        @replay_engine.execute_compensations_from_db(instance_id, lock_id)
+        @storage.clear_compensations(instance_id)
+        cancelled = @storage.cancel_instance(instance_id)
+      ensure
+        @storage.release_lock(instance_id, lock_id)
+      end
+      after_instance_run(instance_id) if cancelled
+      cancelled
     end
 
     # List workflow instances
@@ -306,6 +347,48 @@ module Shikibu
       Values.get(self, instance_id, key, default)
     end
 
+    # Create a schedule. Raises ScheduleExistsError when its id is held by a
+    # live schedule; a name left by an ended schedule is taken over.
+    def create_schedule(schedule)
+      Schedules.create(self, schedule)
+    end
+
+    # Replace a schedule definition. Synchronous: the answer returns after
+    # the schedule recurred into the updated state.
+    def update_schedule(schedule, timeout: nil)
+      Schedules.update(self, schedule, timeout: timeout)
+    end
+
+    # Pause a schedule. A waiting buffered fire is dropped as skipped.
+    def pause_schedule(id, note: '', timeout: nil)
+      Schedules.pause(self, id, note: note, timeout: timeout)
+    end
+
+    # Resume a schedule; firing resumes from the moment of the resume.
+    def resume_schedule(id, note: '', timeout: nil)
+      Schedules.resume(self, id, note: note, timeout: timeout)
+    end
+
+    # Start a run now, whatever overlap or pause state the schedule has.
+    def trigger_schedule(id, timeout: nil)
+      Schedules.trigger(self, id, timeout: timeout)
+    end
+
+    # Delete the schedule instance. Runs it already started keep running.
+    def delete_schedule(id)
+      Schedules.delete(self, id)
+    end
+
+    # Describe one live schedule.
+    def describe_schedule(id)
+      Schedules.describe(self, id)
+    end
+
+    # List live schedules ordered by id.
+    def list_schedules
+      Schedules.list(self)
+    end
+
     # Get registered workflows
     def registered_workflows
       @registered_workflows.dup
@@ -314,7 +397,128 @@ module Shikibu
     # Access the notify listener
     attr_reader :notify_listener
 
+    # Wake this process's resumption loop after an instance was created or
+    # made runnable. Harmless before start.
+    def wake_resumption
+      @worker&.resume_wake_event&.signal
+    end
+
+    # Wake this process's message-delivery loop after a message was stored.
+    def wake_message_delivery
+      @worker&.message_wake_event&.signal
+    end
+
+    # Post-run handling, outside the run lock. It restarts a recur at once,
+    # emits the DOWNs of a terminated instance, wakes their watchers, and
+    # cancels the linked children the ended parent still has. Errors are
+    # logged: the leader sweep retries anything this pass could not do.
+    def after_instance_run(instance_id)
+      instance = @storage.get_instance(instance_id)
+      return unless instance
+
+      if instance[:status] == Status::RECURRED
+        # Only the built-in schedule workflow must start its next iteration at
+        # once, because its control answers are published at the start of that
+        # iteration. Other recurrences keep being picked up by the resumable
+        # sweep as before: their 'recurred' boundary stays observable until the
+        # next iteration actually starts.
+        restart_recurred_instance(instance_id) if instance[:workflow_name] == Schedules::WORKFLOW_NAME
+        return
+      end
+      return unless Status::TERMINAL.include?(instance[:status])
+
+      down_messages = @storage.emit_actor_down_for_target(instance_id)
+      down_messages.each do |message|
+        wake_waiting_subscribers(message[:channel], message[:message_id])
+      rescue StandardError => e
+        warn "[Shikibu::App] Error waking DOWN watcher of #{instance_id}: #{e.class}: #{e.message}"
+      end
+      cancel_linked_targets(instance_id)
+    rescue StandardError => e
+      warn "[Shikibu::App] Post-run handling for #{instance_id} failed: #{e.class}: #{e.message}"
+    end
+
+    # Cancel every cancellable linked child of an ended parent. A child
+    # whose own run holds the lock is retried in the background; the leader
+    # sweep remains the backstop.
+    def cancel_linked_targets(watcher_instance_id)
+      @storage.list_linked_targets(watcher_instance_id, limit: 100).each do |link|
+        cancel_linked_target(link[:target_instance_id], retry_locked: true)
+      end
+    end
+
+    # One linked-target cancellation, also used by the leader backstop. The
+    # target disappearing or ending is success for this purpose; a
+    # compensation in progress is not cancellable (SEMANTICS §1).
+    def cancel_linked_target(target_instance_id, retry_locked:)
+      cancel_workflow(target_instance_id)
+    rescue WorkflowLockedError
+      retry_linked_cancel(target_instance_id) if retry_locked
+      false
+    rescue WorkflowNotFoundError, WorkflowNotCancellableError
+      false
+    rescue StandardError => e
+      warn "[Shikibu::App] Error cancelling linked child #{target_instance_id}: #{e.class}: #{e.message}"
+      false
+    end
+
     private
+
+    # A recurred iteration must start at once: schedule-control answers are
+    # published at the start of that next iteration. Take a fresh lock, mark
+    # the same instance running, release it, and let the resumption loop
+    # claim it. The run does not recurse in place.
+    def restart_recurred_instance(instance_id)
+      lock_id = "#{@worker_id}#restart-#{SecureRandom.hex(8)}"
+      return false unless @storage.try_acquire_lock(instance_id, lock_id)
+
+      begin
+        @storage.update_instance_status(instance_id, Status::RUNNING, lock_id: lock_id)
+      ensure
+        @storage.release_lock(instance_id, lock_id)
+      end
+      wake_resumption
+      true
+    end
+
+    # retryLinkedCancel: 50ms, doubling to 1s, for at most 30s. Shutdown
+    # stops the retry; the child ending or becoming uncancellable stops it too.
+    def retry_linked_cancel(instance_id)
+      @linked_cancel_threads_mutex.synchronize do
+        return if @linked_cancel_retry_ids.include?(instance_id)
+
+        @linked_cancel_retry_ids << instance_id
+        thread = Thread.new do
+          delay = 0.05
+          deadline = Time.now + 30
+          while !@linked_cancel_shutdown && Time.now + delay <= deadline
+            sleep delay
+            break if @linked_cancel_shutdown
+
+            instance = @storage.get_instance(instance_id)
+            break if instance.nil? || Status::TERMINAL.include?(instance[:status])
+
+            begin
+              break if cancel_workflow(instance_id)
+            rescue WorkflowLockedError
+              delay = [delay * 2, 1].min
+            rescue WorkflowNotFoundError, WorkflowNotCancellableError
+              break
+            rescue StandardError => e
+              warn "[Shikibu::App] Linked-cancel retry for #{instance_id} failed: #{e.class}: #{e.message}"
+              break
+            end
+          end
+        ensure
+          @linked_cancel_threads_mutex.synchronize do
+            @linked_cancel_retry_ids.delete(instance_id)
+            @linked_cancel_threads.delete(Thread.current)
+          end
+        end
+        @linked_cancel_threads << thread
+        thread
+      end
+    end
 
     # Wake the subscribers waiting on a channel after an application-level
     # publish commits, as a publish from workflow code does.

@@ -76,14 +76,58 @@ module Shikibu
       def emit_actor_down_for_terminated
         emitted = 0
         DOWN_SWEEP_MAX_BATCHES.times do
-          count, full = emit_actor_down_batch
-          emitted += count
+          messages, full = emit_actor_down_batch
+          emitted += messages.length
           break unless full
         end
         # A recurred instance's lineage lives on: its names are not freed
         terminated = @db[:workflow_instances].where(status: %w[completed failed cancelled]).select(:instance_id)
         @db[:actor_names].where(instance_id: terminated).delete
         emitted
+      end
+
+      # Emit the DOWNs of one terminated target, immediately after the run
+      # that ended it. Returns the inserted message rows (hashes with at
+      # least channel and message_id) so the caller can wake their waiters;
+      # a target that does not exist or is not terminal answers an empty
+      # array. Exactly as in the sweep, only the delete that consumes a
+      # monitor row publishes its DOWN.
+      def emit_actor_down_for_target(target_instance_id)
+        row = @db[:workflow_instances].where(instance_id: target_instance_id).select(:status).first
+        return [] unless row && Status::TERMINAL.include?(row[:status])
+
+        messages = []
+        loop do
+          batch, full = emit_actor_down_batch(target_instance_id)
+          messages.concat(batch)
+          break unless full
+        end
+        @db[:actor_names].where(instance_id: target_instance_id).delete
+        messages
+      end
+
+      # Link monitors whose watcher is terminal and whose target can still
+      # be cancelled. watcher_instance_id restricts the query to one ended
+      # parent; the empty string scans the backstop set. Ordered by monitor
+      # id and bounded (100 by default), as in romancy.
+      def list_linked_targets(watcher_instance_id = '', limit: 100)
+        dataset = @db[:actor_monitors]
+                  .join(:workflow_instances, instance_id: :target_instance_id)
+                  .join(Sequel[:workflow_instances].as(:watcher),
+                        instance_id: Sequel[:actor_monitors][:watcher_instance_id])
+                  .where(Sequel[:watcher][:status] => Status::TERMINAL)
+                  .where(Sequel[:workflow_instances][:status] => Status::CANCELLABLE)
+                  .where(Sequel.like(Sequel[:actor_monitors][:channel], 'shikibu.link.%'))
+                  .order(Sequel[:actor_monitors][:id])
+                  .limit(limit)
+                  .select(
+                    Sequel[:actor_monitors][:watcher_instance_id].as(:watcher_instance_id),
+                    Sequel[:actor_monitors][:target_instance_id].as(:target_instance_id)
+                  )
+        unless watcher_instance_id.empty?
+          dataset = dataset.where(Sequel[:actor_monitors][:watcher_instance_id] => watcher_instance_id)
+        end
+        dataset.all
       end
 
       # Persist a capability grant (secret stored only as a hash).
@@ -322,35 +366,42 @@ module Shikibu
       private
 
       # Consume up to DOWN_SWEEP_BATCH monitors of terminated targets in one
-      # transaction, each with its DOWN. Returns the DOWNs emitted, and
-      # whether the batch was full (more may wait).
-      def emit_actor_down_batch
+      # transaction, each with its DOWN. target_instance_id restricts it to
+      # one target; nil means every terminated target. Returns the inserted
+      # DOWN message rows and whether the batch was full (more may wait).
+      def emit_actor_down_batch(target_instance_id = nil)
         immediate_transaction do
           # The oldest monitors first: overlapping sweeps take the monitors,
           # and the channel locks after them, in the same order.
-          monitors = @db[:actor_monitors]
-                     .join(:workflow_instances, instance_id: :target_instance_id)
-                     .where(status: Status::TERMINAL)
-                     .order(Sequel[:actor_monitors][:id])
-                     .limit(DOWN_SWEEP_BATCH)
-                     .select(
-                       Sequel[:actor_monitors][:id].as(:id),
-                       Sequel[:actor_monitors][:target_instance_id].as(:target_instance_id),
-                       Sequel[:actor_monitors][:channel].as(:channel),
-                       Sequel[:workflow_instances][:status].as(:status)
-                     ).all
+          dataset = @db[:actor_monitors]
+                    .join(:workflow_instances, instance_id: :target_instance_id)
+                    .where(status: Status::TERMINAL)
+                    .order(Sequel[:actor_monitors][:id])
+                    .limit(DOWN_SWEEP_BATCH)
+                    .select(
+                      Sequel[:actor_monitors][:id].as(:id),
+                      Sequel[:actor_monitors][:target_instance_id].as(:target_instance_id),
+                      Sequel[:actor_monitors][:channel].as(:channel),
+                      Sequel[:workflow_instances][:status].as(:status)
+                    )
+          if target_instance_id
+            dataset = dataset.where(Sequel[:actor_monitors][:target_instance_id] => target_instance_id)
+          end
+          monitors = dataset.all
 
           now = current_timestamp
-          emitted = monitors.count do |m|
-            next false unless @db[:actor_monitors].where(id: m[:id]).delete == 1
+          messages = []
+          monitors.each do |m|
+            next unless @db[:actor_monitors].where(id: m[:id]).delete == 1
 
             payload = JSON.generate('type' => 'DOWN', 'actor' => m[:target_instance_id],
                                     'status' => m[:status])
+            message_id = "down-#{SecureRandom.uuid}"
             insert_on_channel(m[:channel]) do
-              @db[:channel_messages].insert(channel: m[:channel], message_id: SecureRandom.uuid,
+              @db[:channel_messages].insert(channel: m[:channel], message_id: message_id,
                                             data_type: 'json', data: payload, published_at: now)
             end
-            true
+            messages << { channel: m[:channel], message_id: message_id }
           end
           # A watcher that sees a DOWN finds the target's names free (a
           # restarted child registers the name again): they are freed with
@@ -358,7 +409,7 @@ module Shikibu
           # is absorbing.
           targets = monitors.map { |m| m[:target_instance_id] }.uniq.sort
           @db[:actor_names].where(instance_id: targets).delete unless targets.empty?
-          [emitted, monitors.size == DOWN_SWEEP_BATCH]
+          [messages, monitors.size == DOWN_SWEEP_BATCH]
         end
       end
     end

@@ -15,13 +15,14 @@ module Shikibu
       ChannelPermissionError => 'channel_forbidden',
       NotOwnerError => 'not_owner',
       CursorNotFoundError => 'cursor_not_found',
-      InvalidArgumentError => 'invalid_argument'
+      InvalidArgumentError => 'invalid_argument',
+      InstanceExistsError => 'instance_exists'
     }.freeze
     KERNEL_STEP_ERRORS_BY_CODE = KERNEL_STEP_ERROR_CODES.invert.freeze
     KERNEL_STEP_ERRORS_BY_NAME = KERNEL_STEP_ERROR_CODES.keys.to_h { |klass| [klass.name, klass] }.freeze
 
     attr_reader :instance_id, :workflow_name, :worker_id, :lock_id, :storage, :hooks, :last_activity_id,
-                :run_abort_error, :capability_key
+                :run_abort_error, :capability_key, :app
     attr_accessor :current_activity_id
 
     def initialize(
@@ -33,7 +34,8 @@ module Shikibu
       history_cache: {},
       replaying: false,
       capability_key: nil,
-      patch_decider: nil
+      patch_decider: nil,
+      app: nil
     )
       @instance_id = instance_id
       @workflow_name = workflow_name
@@ -52,6 +54,7 @@ module Shikibu
       @run_abort_error = nil
       @capability_key = capability_key
       @patch_decider = patch_decider
+      @app = app
     end
 
     # True once an infrastructure error has aborted this run.
@@ -446,6 +449,11 @@ module Shikibu
     return yield unless ctx.is_a?(WorkflowContext)
 
     ctx.step(name, &)
+  end
+
+  def self.receive_timeout_deadline(timeout, deadline = nil)
+    deadline_time = deadline || (Time.now.utc + timeout if timeout)
+    deadline_time ? round_up_deadline(deadline_time) : nil
   end
 
   # A deadline that never passes early (S13): MySQL stores TIMESTAMP(0)

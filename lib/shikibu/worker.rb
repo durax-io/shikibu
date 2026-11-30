@@ -42,6 +42,9 @@ module Shikibu
 
     def stop
       @running = false
+      @resume_wake_event.signal
+      @message_wake_event.signal
+      @outbox_wake_event.signal
       stop_leader_tasks
       @threads.each { |t| t.join(5) }
       @threads.clear
@@ -90,6 +93,7 @@ module Shikibu
           storage.remove_timer(instance_id: instance_id, timer_id: timer_id)
         end
       end
+      @resume_wake_event.signal if fired
       fired
     rescue InstanceTerminatedError
       false # cancelled meanwhile: the cancel removed the timer
@@ -149,7 +153,7 @@ module Shikibu
           messages_delivered = process_pending_messages
 
           # Wait with wake event support
-          @message_wake_event.wait(MESSAGE_CHECK_INTERVAL) if messages_delivered.zero?
+          @message_wake_event.wait(app.message_check_interval) if messages_delivered.zero?
         rescue StandardError => e
           log_error('message_delivery', e)
           interruptible_sleep(5)
@@ -220,7 +224,7 @@ module Shikibu
             handle_timer_expired(timer)
           end
 
-          interruptible_sleep(TIMER_CHECK_INTERVAL)
+          interruptible_sleep(app.timer_check_interval)
         rescue StandardError => e
           log_error('timer_check', e)
           interruptible_sleep(5)
@@ -229,6 +233,7 @@ module Shikibu
     end
 
     # Cleanup stale locks and resume workflows (leader only)
+    # rubocop:disable Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
     def run_stale_lock_cleanup
       while @running && @is_leader
         begin
@@ -257,6 +262,19 @@ module Shikibu
             log_error('delete_expired_capabilities', e)
           end
 
+          # Backstop for linked-child cancellation: a watcher that ended
+          # while its child's run held the lock, or whose post-run pass
+          # crashed, is found here. At most 100 links per pass.
+          begin
+            storage.list_linked_targets('', limit: 100).each do |link|
+              break unless @running
+
+              app.cancel_linked_target(link[:target_instance_id], retry_locked: false)
+            end
+          rescue StandardError => e
+            log_error('linked_child_cancel', e)
+          end
+
           # Orphan-task reclaim: 'claimed' rows older than the lock lease
           # were abandoned by a crashed claimant — reopen them.
           begin
@@ -281,13 +299,15 @@ module Shikibu
             resume_workflow_safe(instance_id)
           end
 
-          interruptible_sleep(STALE_LOCK_INTERVAL)
+          interruptible_sleep(app.stale_lock_interval)
         rescue StandardError => e
           log_error('stale_lock_cleanup', e)
           interruptible_sleep(10)
         end
       end
     end
+
+    # rubocop:enable Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
 
     # Check for timed out subscriptions (leader only)
     def run_timeout_check
@@ -301,7 +321,7 @@ module Shikibu
             handle_subscription_timeout(sub)
           end
 
-          interruptible_sleep(TIMER_CHECK_INTERVAL)
+          interruptible_sleep(app.timer_check_interval)
         rescue StandardError => e
           log_error('timeout_check', e)
           interruptible_sleep(5)
@@ -370,6 +390,7 @@ module Shikibu
       channel = sub[:channel]
       activity_id = sub[:activity_id]
 
+      timed_out = false
       with_instance_lock(instance_id) do |lock_id|
         # Fire only for the wait the scan saw: not satisfied, re-registered
         # or given a new deadline since.
@@ -390,6 +411,7 @@ module Shikibu
 
             # Update status to running for resumption (never from terminal)
             storage.update_instance_status(instance_id, Status::RUNNING, lock_id: lock_id)
+            timed_out = true
           end
 
           # Clear the wait (fired, or stale when not waiting), on every
@@ -398,6 +420,7 @@ module Shikibu
           storage.end_channel_wait(instance_id: instance_id, channel: channel)
         end
       end
+      @resume_wake_event.signal if timed_out
     rescue InstanceTerminatedError
       nil # cancelled meanwhile: the cancel cleared the wait
     rescue StandardError => e
@@ -437,6 +460,7 @@ module Shikibu
         delivered_count += 1 if delivered
       end
 
+      @resume_wake_event.signal if delivered_count.positive?
       delivered_count
     end
 
@@ -460,7 +484,7 @@ module Shikibu
 
     def calculate_backoff(consecutive_empty)
       # Exponential backoff: 2, 4, 8, 16, 32, max 60 seconds + jitter
-      base = WORKFLOW_POLL_INTERVAL
+      base = app.workflow_poll_interval
       exp = [consecutive_empty, 5].min
       backoff = base * (2**exp)
       [backoff, 60].min + (rand * 3)

@@ -116,10 +116,11 @@ module Shikibu
     end
 
     # Caller side: send a request and wait for its durable answer.
-    def request(app, instance_id, name, data, request_id: nil, timeout: nil)
+    def request(app, instance_id, name, data, request_id: nil, timeout: nil, channel: nil)
       validate_caller_arguments!(instance_id, name, data)
       request_id ||= SecureRandom.uuid
       validate_request_id!(request_id)
+      request_chan = channel || request_channel(name)
       reply = reply_channel(instance_id, request_id)
 
       accepted, final = scan_replies(app.storage.channel_messages_after(reply, 0))
@@ -127,13 +128,13 @@ module Shikibu
 
       unless accepted
         wire = { 'id' => request_id, 'data' => data }
-        app.send_to_workflow(instance_id, request_channel(name), wire)
+        app.send_to_workflow(instance_id, request_chan, wire)
       end
 
-      wait_for_answer(app, instance_id, name, request_id, reply, timeout)
+      wait_for_answer(app, instance_id, name, request_id, reply, timeout, channel: request_chan)
     end
 
-    def wait_for_answer(app, instance_id, name, request_id, reply, timeout)
+    def wait_for_answer(app, instance_id, name, request_id, reply, timeout, channel: nil)
       started = Time.now
       poll = POLL_MIN_SECONDS
       loop do
@@ -151,7 +152,10 @@ module Shikibu
           raise RequestUnansweredError.new(instance_id, name, request_id, instance[:status])
         end
 
-        raise MessageTimeoutError.new(request_channel(name), timeout) if timeout && Time.now - started >= timeout
+        if timeout && Time.now - started >= timeout
+          raise MessageTimeoutError.new(channel || request_channel(name),
+                                        timeout)
+        end
 
         sleep [poll, remaining_timeout(started, timeout)].compact.min
         poll = [poll * 2, POLL_MAX_SECONDS].min

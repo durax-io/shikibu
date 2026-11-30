@@ -3,13 +3,14 @@
 module Shikibu
   # Orchestrates workflow execution with deterministic replay
   class ReplayEngine
-    attr_reader :storage, :worker_id, :hooks, :capability_key
+    attr_reader :storage, :worker_id, :hooks, :capability_key, :app
 
-    def initialize(storage:, worker_id:, hooks: nil, capability_key: nil)
+    def initialize(storage:, worker_id:, hooks: nil, capability_key: nil, app: nil)
       @storage = storage
       @worker_id = worker_id
       @hooks = hooks
       @capability_key = capability_key
+      @app = app
     end
 
     # Start a new workflow instance
@@ -114,6 +115,7 @@ module Shikibu
         nil
       ensure
         storage.release_lock(instance_id, lock_id)
+        notify_after_run(instance_id)
       end
     end
 
@@ -287,6 +289,7 @@ module Shikibu
         end
       ensure
         finish_run(heartbeat, instance_id, lock_id)
+        notify_after_run(instance_id)
       end
     rescue LockLostError => e
       # From a fenced write or the heartbeat, also while a handler above was
@@ -431,6 +434,14 @@ module Shikibu
       warn "[Shikibu::ReplayEngine] Lock lost for #{instance_id}; new owner continues"
     end
 
+    # Tell the app a run committed its outcome. The callback itself absorbs
+    # errors: post-run notifications must never fail the run.
+    def notify_after_run(instance_id)
+      app&.after_instance_run(instance_id)
+    rescue StandardError => e
+      warn "[Shikibu::ReplayEngine] Post-run handling for #{instance_id} failed: #{e.class}: #{e.message}"
+    end
+
     # Spawn a lock-heartbeat thread: refreshes the lease and raises
     # LockLostError into the owner thread if the lock is lost.
     def start_lock_heartbeat(instance_id, lock_id, timeout, owner)
@@ -465,7 +476,8 @@ module Shikibu
         history_cache: history_cache,
         replaying: replaying,
         capability_key: capability_key,
-        patch_decider: Patching::PatchDecider.new(patch_history)
+        patch_decider: Patching::PatchDecider.new(patch_history),
+        app: app
       )
     end
 

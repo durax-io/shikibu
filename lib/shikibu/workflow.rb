@@ -213,7 +213,7 @@ module Shikibu
     # @param block [Proc] Activity logic
     # @return [Object] Activity result
     # @raise [ArgumentError] If returns is not a valid typed class
-    def activity(name, retry_policy: nil, returns: nil, &)
+    def activity(name, retry_policy: nil, returns: nil, transactional: true, &)
       ctx.raise_if_run_aborted!
       if returns && !TypedPayload.typed_class?(returns)
         raise ArgumentError, "returns: must be a typed class (Dry::Struct, Data, or duck-typed), got #{returns.inspect}"
@@ -248,7 +248,8 @@ module Shikibu
       end
 
       # Execute the activity
-      result = execute_activity(activity_id, name.to_s, retry_policy || RetryPolicy.default, &)
+      result = execute_activity(activity_id, name.to_s, retry_policy || RetryPolicy.default,
+                                transactional: transactional, &)
       ctx.record_last_activity_id(activity_id)
       result
     end
@@ -343,6 +344,20 @@ module Shikibu
     # (SEMANTICS §2b). See WorkflowContext#patched?.
     def patched?(patch_id)
       ctx.patched?(patch_id)
+    end
+
+    # Start a workflow as a child of this instance. Unless detached: true,
+    # the child is cancelled when this parent ends before it does.
+    # @return [Shikibu::ChildWorkflow]
+    def start_child(workflow_class_or_name, input = nil, instance_id: nil, detached: false)
+      ctx.raise_if_run_aborted!
+      Children.start(ctx, workflow_class_or_name, input, instance_id: instance_id, detached: detached)
+    end
+
+    # Start a child and wait for its result.
+    def execute_child(workflow_class_or_name, input = nil, instance_id: nil, detached: false)
+      ctx.raise_if_run_aborted!
+      Children.execute(ctx, workflow_class_or_name, input, instance_id: instance_id, detached: detached)
     end
 
     # Receive the next request sent to this instance under name.
@@ -457,7 +472,8 @@ module Shikibu
       )
     end
 
-    def execute_activity(activity_id, name, retry_policy, &block)
+    # rubocop:disable Metrics/MethodLength, Metrics/BlockLength
+    def execute_activity(activity_id, name, retry_policy, transactional: true, &block)
       attempt = 0
       started_at = Time.now
       last_error = nil
@@ -477,19 +493,36 @@ module Shikibu
           # current_activity_id marks the executing body (FS gate, direct
           # kernel calls).
           phase = :begin
-          result = ctx.storage.attempt_transaction do
-            phase = :body
-            res = with_activity_body(activity_id, &block)
-            phase = :record
+          result = if transactional
+                     ctx.storage.attempt_transaction do
+                       phase = :body
+                       res = with_activity_body(activity_id, &block)
+                       phase = :record
 
-            # Record successful result (atomic with activity execution)
-            record_activity_completed(
-              ctx, activity_id,
-              event_data: { result: res }
-            )
+                       # Record successful result (atomic with activity execution)
+                       record_activity_completed(
+                         ctx, activity_id,
+                         event_data: { result: res }
+                       )
 
-            res
-          end
+                       res
+                     end
+                   else
+                     # A non-transactional activity's effects are its own;
+                     # only the outcome record is transactional. If that
+                     # record cannot commit, a retry may execute the effects
+                     # again, which is the meaning of non-transactional.
+                     phase = :body
+                     res = with_activity_body(activity_id, &block)
+                     phase = :record
+                     ctx.storage.attempt_transaction do
+                       record_activity_completed(
+                         ctx, activity_id,
+                         event_data: { result: res }
+                       )
+                     end
+                     res
+                   end
 
           # Cache for replay (outside transaction)
           ctx.cache_result(activity_id, {
@@ -533,6 +566,8 @@ module Shikibu
         end
       end
     end
+
+    # rubocop:enable Metrics/MethodLength, Metrics/BlockLength
 
     # Record the failure the activity gave up with. Failing to record it is
     # a storage error, not an outcome: the run ends (lock loss included).

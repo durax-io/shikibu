@@ -221,7 +221,8 @@ module Shikibu
     # targeted_events (wait_event) also reads the instance's own direct
     # channel "{channel}:{instance_id}", where the CloudEvents targeted at it
     # are stored, and takes the oldest pending message of the two.
-    def receive(ctx, channel, timeout: nil, mode: :broadcast, capability_token: nil, targeted_events: false)
+    def receive(ctx, channel, timeout: nil, mode: :broadcast, capability_token: nil, targeted_events: false,
+                deadline: nil)
       ctx.raise_if_run_aborted!
       mode_str = mode.to_s
       activity_id = ctx.generate_activity_id("receive:#{channel}")
@@ -271,7 +272,7 @@ module Shikibu
       end
 
       # No message available, suspend workflow
-      timeout_at = timeout ? Shikibu.round_up_deadline(Time.now.utc + timeout) : nil
+      timeout_at = Shikibu.receive_timeout_deadline(timeout, deadline)
 
       raise WaitForChannelSignal.new(
         channel: actual_channel,

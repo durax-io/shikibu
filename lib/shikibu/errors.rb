@@ -249,6 +249,87 @@ module Shikibu
     end
   end
 
+  # An instance id that a recorded step would create exists already.
+  class InstanceExistsError < Error
+    attr_reader :instance_id
+
+    def initialize(instance_id_or_message = nil)
+      if instance_id_or_message.is_a?(String) && instance_id_or_message.include?(' ')
+        @instance_id = nil
+        super
+      else
+        @instance_id = instance_id_or_message
+        message = if instance_id_or_message
+                    "Workflow instance #{instance_id_or_message} already exists"
+                  else
+                    'Workflow instance already exists'
+                  end
+        super(message)
+      end
+    end
+  end
+
+  # A cancellation found the instance's run lock held.
+  class WorkflowLockedError < Error
+    attr_reader :instance_id
+
+    def initialize(instance_id)
+      @instance_id = instance_id
+      super("Workflow #{instance_id} is locked by a running worker")
+    end
+  end
+
+  # A cancellation found an instance that cannot be cancelled.
+  class WorkflowNotCancellableError < Error
+    attr_reader :instance_id, :status
+
+    def initialize(instance_id, status)
+      @instance_id = instance_id
+      @status = status
+      super("Workflow #{instance_id} is not cancellable in status #{status}")
+    end
+  end
+
+  # A child workflow ended without completing.
+  class ChildWorkflowError < Error
+    attr_reader :instance_id, :status, :message
+
+    def initialize(instance_id:, status:, message: nil)
+      @instance_id = instance_id
+      @status = status
+      @message = message
+      text = "child workflow #{instance_id} #{status}"
+      text += ": #{message}" if message && !message.empty?
+      super(text)
+    end
+  end
+
+  # A child workflow failed.
+  class ChildWorkflowFailedError < ChildWorkflowError; end
+
+  # A child workflow was cancelled.
+  class ChildWorkflowCancelledError < ChildWorkflowError; end
+
+  # A schedule id belongs to a live schedule already.
+  class ScheduleExistsError < Error
+    attr_reader :schedule_id
+
+    def initialize(schedule_id)
+      @schedule_id = schedule_id
+      super("Schedule #{schedule_id} already exists")
+    end
+  end
+
+  # A schedule does not exist or its instance has ended.
+  class ScheduleNotFoundError < Error
+    attr_reader :schedule_id
+
+    def initialize(schedule_id)
+      @schedule_id = schedule_id
+      super("Schedule #{schedule_id} not found")
+    end
+  end
+
   # Kernel argument validation failed before storage was touched.
   class InvalidArgumentError < ArgumentError; end
 end

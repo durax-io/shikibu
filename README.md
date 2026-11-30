@@ -33,6 +33,8 @@ Shikibu is a Ruby port of [Edda](https://github.com/i2y/edda) (Python), providin
 - 📤 **External Messaging**: Send direct or broadcast/competing channel messages from application code
 - 🔂 **Durable Requests**: Point-to-point requests with persistent replies shared across runtimes
 - 🗃️ **Durable Values**: Publish small JSON workflow values readable after recur or completion
+- 🧒 **Child Workflows**: Start linked or detached child workflows and wait for their durable results
+- ⏰ **Schedules**: Cron and interval schedules with overlap policies, catch-up, and synchronous controls
 - 📏 **History Stats**: Measure current-iteration history size to guide bounded-history recursion
 - 📡 **PostgreSQL LISTEN/NOTIFY**: Real-time event delivery without polling
 - 🌍 **Rack Integration**: Works with Rails, Sinatra, Hanami, and any Rack-compatible framework
