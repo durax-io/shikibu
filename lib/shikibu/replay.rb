@@ -356,7 +356,7 @@ module Shikibu
       # If a pending message is found inside the tx the wait is skipped and
       # the instance stays 'running' — the resumable sweep replays it into
       # the pending message (missed-wakeup closure).
-      storage.register_channel_wait(
+      registered = storage.register_channel_wait(
         instance_id: instance_id,
         worker_id: lock_id,
         channel: signal.channel,
@@ -365,6 +365,10 @@ module Shikibu
         timeout_at: signal.timeout_at,
         also_channels: signal.also_channels
       )
+      # Wake the resumption loop now instead of leaving the instance to its
+      # next poll, which backs off to a minute on an idle worker.
+      app&.wake_resumption unless registered
+      registered
     end
 
     def handle_recur(instance_id, _workflow_class, signal, lock_id)
