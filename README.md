@@ -29,6 +29,11 @@ Shikibu is a Ruby port of [Edda](https://github.com/i2y/edda) (Python), providin
 - ⏱️ **Event & Timer Waiting**: Free up worker resources while waiting for events or timers
 - 📬 **Channel-based Messaging**: Actor-model style communication with competing and broadcast modes
 - 🧩 **Actor OS Primitives**: Names, monitors, capabilities and sealed channels, tasks, an actor filesystem and supervision trees, shared with Romancy (Go) and Edda (Python)
+- 🩹 **Patching**: Change workflow code safely while existing instances keep deterministic branches
+- 📤 **External Messaging**: Send direct or broadcast/competing channel messages from application code
+- 🔂 **Durable Requests**: Point-to-point requests with persistent replies shared across runtimes
+- 🗃️ **Durable Values**: Publish small JSON workflow values readable after recur or completion
+- 📏 **History Stats**: Measure current-iteration history size to guide bounded-history recursion
 - 📡 **PostgreSQL LISTEN/NOTIFY**: Real-time event delivery without polling
 - 🌍 **Rack Integration**: Works with Rails, Sinatra, Hanami, and any Rack-compatible framework
 - 🔧 **Sidekiq/ActiveJob**: Background worker integration for Rails applications

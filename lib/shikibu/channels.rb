@@ -236,6 +236,7 @@ module Shikibu
       # Check cache during replay
       if ctx.replaying? && ctx.cached_result?(activity_id)
         cached = ctx.get_cached_result(activity_id)
+        ctx.note_replayed_activity(activity_id)
         return build_message_from_cached(cached) if cached[:event_type] == EventType::CHANNEL_MESSAGE_RECEIVED
         raise ChannelPermissionError, cached[:error_message] if cached[:event_type] == EventType::ACTIVITY_FAILED
 

@@ -192,6 +192,63 @@ module Shikibu
   # A channel-read cursor no longer names an existing message.
   class CursorNotFoundError < Error; end
 
+  # A direct send or request targets an instance that already completed.
+  class WorkflowAlreadyCompletedError < Error
+    attr_reader :instance_id
+
+    def initialize(instance_id)
+      @instance_id = instance_id
+      super("Workflow #{instance_id} already completed")
+    end
+  end
+
+  # A direct send or request targets an instance that already failed.
+  class WorkflowAlreadyFailedError < Error
+    attr_reader :instance_id
+
+    def initialize(instance_id)
+      @instance_id = instance_id
+      super("Workflow #{instance_id} already failed")
+    end
+  end
+
+  # A direct send or request targets an instance that was cancelled.
+  class WorkflowAlreadyCancelledError < Error
+    attr_reader :instance_id
+
+    def initialize(instance_id)
+      @instance_id = instance_id
+      super("Workflow #{instance_id} already cancelled")
+    end
+  end
+
+  # A workflow rejected a request; carries the rejection reason.
+  class RequestRejectedError < Error
+    attr_reader :instance_id, :name, :request_id, :reason
+
+    def initialize(instance_id, name, request_id, reason)
+      @instance_id = instance_id
+      @name = name
+      @request_id = request_id
+      @reason = reason
+      super("request #{request_id.inspect} to instance #{instance_id} under #{name.inspect} rejected: #{reason}")
+    end
+  end
+
+  # The instance ended without answering a request; carries its status.
+  class RequestUnansweredError < Error
+    attr_reader :instance_id, :name, :request_id, :status
+
+    def initialize(instance_id, name, request_id, status)
+      @instance_id = instance_id
+      @name = name
+      @request_id = request_id
+      @status = status
+      super("request #{request_id.inspect} to instance #{instance_id} under #{name.inspect} unanswered: " \
+            "instance ended with status #{status}")
+    end
+  end
+
   # Kernel argument validation failed before storage was touched.
   class InvalidArgumentError < ArgumentError; end
 end

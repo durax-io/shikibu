@@ -32,7 +32,8 @@ module Shikibu
       hooks: nil,
       history_cache: {},
       replaying: false,
-      capability_key: nil
+      capability_key: nil,
+      patch_decider: nil
     )
       @instance_id = instance_id
       @workflow_name = workflow_name
@@ -50,6 +51,7 @@ module Shikibu
       @last_activity_id = nil
       @run_abort_error = nil
       @capability_key = capability_key
+      @patch_decider = patch_decider
     end
 
     # True once an infrastructure error has aborted this run.
@@ -82,6 +84,58 @@ module Shikibu
       @last_activity_id = activity_id
     end
 
+    # Advance this run's replay position when a record loaded at run start
+    # is handed back instead of running code (SEMANTICS §2b).
+    def note_replayed_activity(activity_id)
+      @patch_decider&.note_cache_hit(activity_id)
+    end
+
+    # Whether this instance runs the code introduced with patch_id
+    # (SEMANTICS §2b). The answer is memoized for the run. Inside an
+    # activity body or compensation it is always true: that code always runs
+    # in the current version. Without an engine (a bare context) it is true.
+    def patched?(patch_id)
+      return true if current_activity_id || @patch_decider.nil?
+
+      validate_patch_id!(patch_id)
+      if run_aborted?
+        answer = @patch_decider.memoized_answer(patch_id)
+        return answer unless answer.equal?(Patching::PatchDecider::NO_MEMOIZED_ANSWER)
+
+        return false
+      end
+
+      answer, write_marker = @patch_decider.decide(patch_id)
+      write_patch_marker(patch_id) if write_marker
+      answer
+    end
+
+    # Receive the next request sent to this instance under name
+    # (SEMANTICS §3f).
+    # @return [Requests::IncomingRequest]
+    def receive_request(name, timeout: nil, type: nil)
+      raise_if_run_aborted!
+      Requests.receive(self, name, timeout: timeout, type: type)
+    end
+
+    # Publish a durable value for readers outside the workflow (SEMANTICS §8).
+    def set_value(key, value)
+      raise_if_run_aborted!
+      Values.set(self, key, value)
+    end
+
+    # The number of rows and stored data bytes of the instance's current
+    # iteration history. A recorded read step from workflow code; live
+    # inside an activity body, which records nothing.
+    # @return [HistoryStats]
+    def history_stats
+      stats = step('shikibu.history_stats') do
+        events, bytes = storage.get_history_stats(instance_id)
+        { events: events, bytes: bytes }
+      end
+      HistoryStats.new(stats[:events], stats[:bytes])
+    end
+
     # Check if currently replaying from history
     def replaying?
       @replaying
@@ -100,7 +154,10 @@ module Shikibu
       return yield if current_activity_id || lock_id.nil?
 
       step_id = generate_activity_id(name)
-      return replay_step(get_cached_result(step_id)) if cached_result?(step_id)
+      if cached_result?(step_id)
+        note_replayed_activity(step_id)
+        return replay_step(get_cached_result(step_id))
+      end
 
       record_step(step_id, &)
     end
@@ -228,7 +285,10 @@ module Shikibu
       timer_id ||= generate_activity_id('timer')
 
       # Check if already expired in history
-      return get_cached_result(timer_id) if replaying? && cached_result?(timer_id)
+      if replaying? && cached_result?(timer_id)
+        note_replayed_activity(timer_id)
+        return get_cached_result(timer_id)
+      end
 
       # Register timer and suspend
       raise WaitForTimerSignal.new(
@@ -281,6 +341,30 @@ module Shikibu
     end
 
     private
+
+    def validate_patch_id!(patch_id)
+      valid = patch_id.is_a?(String) && patch_id.bytesize.between?(1, Patching::MAX_PATCH_ID_BYTES)
+      return if valid
+
+      size = patch_id.is_a?(String) ? patch_id.bytesize : 0
+      raise InvalidArgumentError,
+            "patch ID must be non-empty and at most #{Patching::MAX_PATCH_ID_BYTES} bytes (got #{size} bytes)"
+    end
+
+    # Append the marker in the run's fenced history write. If the write
+    # fails the run is poisoned but this call still returns the memoized
+    # answer; the engine discards the run when workflow code unwinds.
+    def write_patch_marker(patch_id)
+      storage.append_history(
+        lock_id: lock_id,
+        instance_id: instance_id,
+        activity_id: "#{Patching::MARKER_ACTIVITY_PREFIX}#{patch_id}",
+        event_type: EventType::PATCH_MARKER,
+        event_data: { patch_id: patch_id }
+      )
+    rescue StandardError => e
+      poison_run!(e)
+    end
 
     def record_step(step_id)
       result = storage.transaction do

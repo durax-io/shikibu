@@ -279,6 +279,33 @@ module Shikibu
       hooks&.on_event_sent&.call(event_type, @service_name, data)
     end
 
+    # Send a message to an instance's direct channel from outside workflow
+    # code (SEMANTICS §3e). Returns once the message is stored.
+    # @return [String] Message ID
+    def send_to_workflow(instance_id, channel, data, metadata: nil, capability_token: nil)
+      ExternalMessages.send_to_workflow(self, instance_id, channel, data,
+                                        metadata: metadata, capability_token: capability_token)
+    end
+
+    # Publish a message on a channel from outside workflow code
+    # (SEMANTICS §3e). Returns once the message is stored.
+    # @return [String] Message ID
+    def publish_to_channel(channel, data, metadata: nil, capability_token: nil)
+      ExternalMessages.publish_to_channel(self, channel, data,
+                                          metadata: metadata, capability_token: capability_token)
+    end
+
+    # Send a request to an instance and wait for its durable answer
+    # (SEMANTICS §3f).
+    def request(instance_id, name, data, request_id: nil, timeout: nil)
+      Requests.request(self, instance_id, name, data, request_id: request_id, timeout: timeout)
+    end
+
+    # Read a value the instance published with set_value (SEMANTICS §8).
+    def get_value(instance_id, key, default = nil)
+      Values.get(self, instance_id, key, default)
+    end
+
     # Get registered workflows
     def registered_workflows
       @registered_workflows.dup
@@ -288,6 +315,12 @@ module Shikibu
     attr_reader :notify_listener
 
     private
+
+    # Wake the subscribers waiting on a channel after an application-level
+    # publish commits, as a publish from workflow code does.
+    def wake_waiting_subscribers(channel, message_id)
+      Channels.send(:wake_waiting_subscribers, storage, channel, message_id, worker_id: @worker_id)
+    end
 
     # Deliver a targeted event on the target's direct channel. A target that
     # waits on the event type alone (a wait_event that began before targeted

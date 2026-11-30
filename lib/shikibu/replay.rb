@@ -83,7 +83,7 @@ module Shikibu
 
       # Load history and build cache
       history = storage.get_history(instance_id)
-      history_cache = build_history_cache(history)
+      history_cache, patch_history = build_history_cache(history)
 
       execute_workflow(
         instance_id,
@@ -91,6 +91,7 @@ module Shikibu
         instance[:input_data],
         replaying: true,
         history_cache: history_cache,
+        patch_history: patch_history,
         lock_id: lock_id
       )
     end
@@ -229,14 +230,15 @@ module Shikibu
     # Run (or replay) the workflow under the instance lock. A resumed
     # instance is set running again first; one that terminated meanwhile
     # (e.g. was cancelled) refuses that write and the run ends at once.
-    def execute_workflow(instance_id, workflow_class, input, replaying:, history_cache: {}, lock_id: nil)
+    def execute_workflow(instance_id, workflow_class, input, replaying:, history_cache: {}, patch_history: nil,
+                         lock_id: nil)
       lock_id = run_lock(instance_id, lock_id, workflow_class.lock_timeout)
       # Heartbeat interrupts the run if the lease is lost (see below).
       heartbeat = start_lock_heartbeat(instance_id, lock_id, workflow_class.lock_timeout, Thread.current)
 
       begin
         storage.update_instance_status(instance_id, Status::RUNNING, lock_id: lock_id) if replaying
-        ctx = build_context(instance_id, workflow_class, lock_id, history_cache, replaying)
+        ctx = build_context(instance_id, workflow_class, lock_id, history_cache, replaying, patch_history)
 
         # Call hooks
         hooks&.on_workflow_start&.call(instance_id, workflow_class.workflow_name, input)
@@ -452,7 +454,7 @@ module Shikibu
       end
     end
 
-    def build_context(instance_id, workflow_class, lock_id, history_cache, replaying)
+    def build_context(instance_id, workflow_class, lock_id, history_cache, replaying, patch_history = nil)
       WorkflowContext.new(
         instance_id: instance_id,
         workflow_name: workflow_class.workflow_name,
@@ -462,7 +464,8 @@ module Shikibu
         hooks: hooks,
         history_cache: history_cache,
         replaying: replaying,
-        capability_key: capability_key
+        capability_key: capability_key,
+        patch_decider: Patching::PatchDecider.new(patch_history)
       )
     end
 
@@ -493,19 +496,31 @@ module Shikibu
       end
     end
 
+    # Build the replay cache and the patch history of the current
+    # iteration. Only entries a replay can hand back in place of running
+    # code count for patching; markers, compensations and workflow-level
+    # records are not entries, and a marker is not an activity result.
     def build_history_cache(history)
       cache = {}
+      patch_history = Patching::PatchHistory.new
       history.each do |event|
         event_type = event[:event_type]
         data = event[:data]
 
+        if event_type == EventType::PATCH_MARKER
+          patch_history.note_marker(event)
+          next
+        end
+        next unless replayable_history_entry?(event_type)
+
+        patch_history.note_recorded(event[:activity_id], event[:id])
         cache[event[:activity_id]] = case event_type
                                      when EventType::CHANNEL_MESSAGE_RECEIVED, EventType::MESSAGE_TIMEOUT,
                                           EventType::TIMER_EXPIRED
                                        # For channel messages and timer events, preserve the full data structure
                                        { event_type: event_type, data: data }
                                      else
-                                       # For activity completed/failed
+                                       # For activity completed/failed and event outcomes
                                        {
                                          event_type: event_type,
                                          result: data&.dig(:result),
@@ -515,7 +530,13 @@ module Shikibu
                                        }
                                      end
       end
-      cache
+      [cache, patch_history]
+    end
+
+    def replayable_history_entry?(event_type)
+      [EventType::ACTIVITY_COMPLETED, EventType::ACTIVITY_FAILED,
+       EventType::CHANNEL_MESSAGE_RECEIVED, EventType::MESSAGE_TIMEOUT,
+       EventType::TIMER_EXPIRED, EventType::EVENT_RECEIVED].include?(event_type)
     end
 
     def symbolize_keys(hash)

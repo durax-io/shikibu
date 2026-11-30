@@ -228,6 +228,7 @@ module Shikibu
       # Check for cached result during replay
       if ctx.replaying? && ctx.cached_result?(activity_id)
         cached = ctx.get_cached_result(activity_id)
+        ctx.note_replayed_activity(activity_id)
         handle_cached_result(activity_id, cached)
         ctx.record_last_activity_id(activity_id)
 
@@ -336,6 +337,29 @@ module Shikibu
     # wait is not lost.
     def wait_event(event_type, timeout: nil)
       Channels.receive(ctx, event_type, timeout: timeout, mode: ChannelMode::BROADCAST, targeted_events: true)
+    end
+
+    # Whether this instance takes the branch introduced with patch_id
+    # (SEMANTICS §2b). See WorkflowContext#patched?.
+    def patched?(patch_id)
+      ctx.patched?(patch_id)
+    end
+
+    # Receive the next request sent to this instance under name.
+    # @return [Requests::IncomingRequest]
+    def receive_request(name, timeout: nil, type: nil)
+      ctx.receive_request(name, timeout: timeout, type: type)
+    end
+
+    # Publish a durable value for readers outside the workflow.
+    def set_value(key, value)
+      ctx.set_value(key, value)
+    end
+
+    # Row count and stored bytes of the current iteration history.
+    # @return [HistoryStats]
+    def history_stats
+      ctx.history_stats
     end
 
     def instance_id

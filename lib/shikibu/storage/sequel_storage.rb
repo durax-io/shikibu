@@ -391,6 +391,27 @@ module Shikibu
         nil
       end
 
+      # Count the rows and stored data bytes of the instance's current
+      # iteration history. Byte counts are octets, not characters: the
+      # JSON text column through the dialect's byte-length function, the
+      # binary column directly (SEMANTICS §5).
+      def get_history_stats(instance_id)
+        byte_expression = case @db.database_type
+                          when :postgres
+                            'COALESCE(octet_length(event_data), 0) + COALESCE(octet_length(event_data_binary), 0)'
+                          when :mysql
+                            'COALESCE(LENGTH(event_data), 0) + COALESCE(LENGTH(event_data_binary), 0)'
+                          else
+                            'COALESCE(LENGTH(CAST(event_data AS BLOB)), 0) + COALESCE(LENGTH(event_data_binary), 0)'
+                          end
+        row = @db[:workflow_history]
+              .where(instance_id: instance_id)
+              .select(Sequel.lit('COUNT(*) AS events'),
+                      Sequel.lit("COALESCE(SUM(#{byte_expression}), 0) AS bytes"))
+              .first
+        [row[:events].to_i, row[:bytes].to_i]
+      end
+
       def get_history(instance_id)
         @db[:workflow_history]
           .where(instance_id: instance_id)

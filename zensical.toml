@@ -30,6 +30,10 @@ nav = [
     { "Saga Pattern & Compensation" = "core-features/saga-compensation.md" },
     { "Channel API" = "core-features/channels.md" },
     { "Automatic Retry" = "core-features/retry.md" },
+    { "Sending from Outside Workflows" = "core-features/external-messages.md" },
+    { "Requests and Values" = "core-features/requests-and-values.md" },
+    { "Patching" = "core-features/patching.md" },
+    { "History Stats" = "core-features/history-stats.md" },
     { "Durable Execution" = [
       { "Deterministic Replay" = "core-features/durable-execution/replay.md" },
     ]},
