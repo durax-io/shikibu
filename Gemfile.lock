@@ -7,6 +7,7 @@ PATH
       rack (~> 3.1)
       sequel (~> 5.0)
       sqlite3 (~> 2.0)
+      tzinfo (~> 2.0)
 
 GEM
   remote: https://rubygems.org/
@@ -135,6 +136,8 @@ GEM
     testcontainers-core (0.2.0)
       docker-api (~> 2.2)
     tsort (0.2.0)
+    tzinfo (2.0.6)
+      concurrent-ruby (~> 1.0)
     unicode-display_width (3.2.0)
       unicode-emoji (~> 4.1)
     unicode-emoji (4.2.0)

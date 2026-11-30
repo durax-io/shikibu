@@ -32,6 +32,7 @@ Gem::Specification.new do |spec|
   spec.add_dependency 'rack', '~> 3.1'
   spec.add_dependency 'sequel', '~> 5.0'
   spec.add_dependency 'sqlite3', '~> 2.0'
+  spec.add_dependency 'tzinfo', '~> 2.0'
 
   # Development dependencies
   spec.add_development_dependency 'dry-struct', '~> 1.6'
