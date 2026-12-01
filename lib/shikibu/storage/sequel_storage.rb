@@ -225,9 +225,9 @@ module Shikibu
           .map(&:to_h)
       end
 
-      # Atomically claim resumable workflows (status='running', unlocked):
-      # select candidates under FOR UPDATE SKIP LOCKED (Postgres/MySQL) then
-      # stamp the caller's lock identity, in one transaction. Returned rows
+      # Atomically claim resumable workflows (running first, then recurred,
+      # unlocked): select candidates under FOR UPDATE SKIP LOCKED (Postgres/MySQL)
+      # then stamp the caller's lock identity, in one transaction. Returned rows
       # are already locked by worker_id. workflow_names limits the claim to
       # the workflows this worker has registered (nil = any): claiming what
       # it cannot run only to release it again would starve the instance.
@@ -238,16 +238,17 @@ module Shikibu
         expires = now + timeout
 
         immediate_transaction do
-          dataset = @db[:workflow_instances]
-                    .where(status: RESUMABLE_STATUSES)
-                    .where(locked_by: nil)
-                    .where(framework: FRAMEWORK)
-                    .order(:updated_at)
-                    .limit(limit)
-          dataset = dataset.where(workflow_name: workflow_names) if workflow_names
-          dataset = dataset.for_update.skip_locked unless @db.database_type == :sqlite
+          rows = []
+          [Status::RUNNING, Status::RECURRED].each do |status|
+            remaining = limit - rows.length
+            break unless remaining.positive?
 
-          rows = dataset.select(:instance_id, :workflow_name, :source_hash).all
+            # MySQL locks every row a locking read reads. Two status ranges
+            # cannot use idx_instances_claim for updated_at order, so MySQL
+            # sorts (it also sorts a small table without the hint) and locks
+            # every candidate. One status with the index hint reads in claim order.
+            rows.concat(resumable_claim_dataset(status: status, limit: remaining, workflow_names: workflow_names).all)
+          end
           return [] if rows.empty?
 
           ids = rows.map { |r| r[:instance_id] }
@@ -820,6 +821,25 @@ module Shikibu
       end
 
       private
+
+      def resumable_claim_dataset(status:, limit:, workflow_names:)
+        dataset = @db[:workflow_instances]
+                  .where(status: status, locked_by: nil, framework: FRAMEWORK)
+                  .order(:updated_at)
+                  .limit(limit)
+        dataset = dataset.where(workflow_name: workflow_names) if workflow_names
+        dataset = dataset.for_update.skip_locked unless @db.database_type == :sqlite
+        dataset.select(*resumable_claim_columns)
+      end
+
+      def resumable_claim_columns
+        if mysql?
+          [Sequel.lit('/*+ INDEX(workflow_instances idx_instances_claim) */ instance_id'),
+           :workflow_name, :source_hash]
+        else
+          %i[instance_id workflow_name source_hash]
+        end
+      end
 
       def configure_database
         case @db.database_type
