@@ -14,7 +14,7 @@ class OrderWorkflow < Shikibu::Workflow
   # Optional: enable event handling
   event_handler true
 
-  # Optional: custom lock timeout (default: 300 seconds)
+  # Optional: custom lock timeout (5 minutes by default)
   lock_timeout 600
 
   def execute(order_id:, amount:)
@@ -29,7 +29,7 @@ end
 |--------|-------------|
 | `workflow_name(name)` | Set the workflow identifier |
 | `event_handler(bool)` | Enable CloudEvents handling |
-| `lock_timeout(seconds)` | Set lock timeout (default: 300s) |
+| `lock_timeout(seconds)` | Set lock timeout (5 minutes by default) |
 | `run(**input)` | Start workflow using global app |
 | `start(app, **input)` | Start workflow with specific app |
 

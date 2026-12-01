@@ -562,7 +562,7 @@ app = Shikibu::App.new(
 
 **Features**:
 - Each workflow instance runs on only one worker at a time
-- Automatic stale lock cleanup (5-minute timeout)
+- Automatic stale lock cleanup; the lock timeout is 5 minutes by default and is configured per workflow with `lock_timeout(seconds)`
 - Crashed workflows automatically resume on any available worker
 - A worker claims only instances of the workflows it has registered, so register the same workflows on every worker that should be able to resume them
 
