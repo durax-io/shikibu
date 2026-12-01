@@ -382,7 +382,7 @@ RSpec.describe 'Child workflows' do
                                 owner_service: 'test', input_data: {}, status: Shikibu::Status::COMPLETED)
     app.storage.create_instance(instance_id: child, workflow_name: 'child_sleeper',
                                 source_hash: ChildSleeper.source_hash,
-                                owner_service: 'test', input_data: {}, status: Shikibu::Status::RUNNING)
+                                owner_service: 'test', input_data: {}, status: Shikibu::Status::WAITING_FOR_TIMER)
     app.storage.monitor_actor(parent, child, "shikibu.link.#{child}:#{parent}")
     links = app.storage.list_linked_targets('', limit: 100)
     expect(links.map { |row| row[:target_instance_id] }).to include(child)
