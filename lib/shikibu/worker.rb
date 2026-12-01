@@ -117,12 +117,28 @@ module Shikibu
 
       while @running
         begin
-          lock_id = new_lock_identity(worker_id)
-          workflows = storage.claim_resumable_workflows(
-            worker_id: lock_id, limit: 10, workflow_names: app.registered_workflows.keys
-          )
+          ran_count = 0
 
-          if workflows.empty?
+          10.times do
+            break unless @running
+
+            lock_id = new_lock_identity(worker_id)
+            workflows = storage.claim_resumable_workflows(
+              worker_id: lock_id, limit: 1, workflow_names: app.registered_workflows.keys
+            )
+            break if workflows.empty?
+
+            workflows.each do |wf|
+              # Shutting down: hand claimed-but-unstarted instances back
+              next storage.release_lock(wf[:instance_id], lock_id) unless @running
+
+              # Continue the claim's lock epoch (no second acquisition)
+              resume_workflow_safe(wf[:instance_id], lock_id: lock_id)
+              ran_count += 1
+            end
+          end
+
+          if ran_count.zero?
             consecutive_empty += 1
             backoff = calculate_backoff(consecutive_empty)
 
@@ -130,13 +146,6 @@ module Shikibu
             consecutive_empty = 0 if @resume_wake_event.wait(backoff)
           else
             consecutive_empty = 0
-            workflows.each do |wf|
-              # Shutting down: hand claimed-but-unstarted instances back
-              next storage.release_lock(wf[:instance_id], lock_id) unless @running
-
-              # Continue the claim's lock epoch (no second acquisition)
-              resume_workflow_safe(wf[:instance_id], lock_id: lock_id)
-            end
           end
         rescue StandardError => e
           log_error('workflow_resumption', e)

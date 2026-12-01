@@ -11,6 +11,20 @@ class RgLeaseSleeper < Shikibu::Workflow
   end
 end
 
+class RgResumableBlocker < Shikibu::Workflow
+  workflow_name 'rg_resumable_blocker'
+
+  class << self
+    attr_accessor :started, :release
+  end
+
+  def execute
+    self.class.started << ctx.instance_id
+    self.class.release.pop
+    { done: true }
+  end
+end
+
 # Leases, claims and the stale sweep must agree on UTC regardless of the
 # host time zone, and a worker must resume an instance under the lock
 # identity it claimed it with.
@@ -20,10 +34,14 @@ RSpec.describe 'Resume under claimed lease' do
 
   before do
     Shikibu.clear_registry!
+    RgResumableBlocker.started = Queue.new
+    RgResumableBlocker.release = Queue.new
     app.register(RgLeaseSleeper)
+    app.register(RgResumableBlocker)
   end
 
   after do
+    10.times { RgResumableBlocker.release << true }
     app.shutdown
     Shikibu.clear_registry!
     TestDatabase.cleanup
@@ -77,6 +95,23 @@ RSpec.describe 'Resume under claimed lease' do
     deadline = Time.now + 10
     sleep 0.2 while app.get_status(iid) != 'completed' && Time.now < deadline
     expect(app.get_status(iid)).to eq('completed')
+  end
+
+  it 'leases only the resumable instance the worker is running' do
+    ids = %w[blocked-a blocked-b blocked-c]
+    ids.each { |iid| app.create_workflow(RgResumableBlocker, instance_id: iid) }
+
+    app.start
+    first = RgResumableBlocker.started.pop(timeout: 5)
+    raise 'the first resumed run did not start' unless first
+
+    unstarted = ids - [first]
+    expect(unstarted.map { |iid| storage.get_instance(iid)[:locked_by] }).to all(be_nil)
+
+    ids.length.times { RgResumableBlocker.release << true }
+    deadline = Time.now + 10
+    sleep 0.1 while ids.any? { |iid| app.get_status(iid) != 'completed' } && Time.now < deadline
+    expect(ids.map { |iid| app.get_status(iid) }).to eq(%w[completed completed completed])
   end
 
   it 'stamps every lease in UTC and a fresh claim cannot be stolen' do
