@@ -69,6 +69,7 @@ module Shikibu
       instance_id = timer[:instance_id]
       timer_id = timer[:timer_id]
       activity_id = timer[:activity_id]
+      row_id = timer[:id]
       fired = false
 
       with_instance_lock(instance_id) do |lock_id|
@@ -76,6 +77,10 @@ module Shikibu
         next unless status == Status::WAITING_FOR_TIMER || finished?(status)
 
         storage.transaction do
+          # Delete the row the caller read before recording anything. If it is
+          # already gone, the rollback removes every effect of this stale fire.
+          raise Sequel::Rollback unless storage.remove_timer_by_id(row_id)
+
           unless finished?(status)
             storage.append_history(
               lock_id: lock_id,
@@ -88,9 +93,6 @@ module Shikibu
             storage.update_instance_status(instance_id, Status::RUNNING, lock_id: lock_id)
             fired = true
           end
-
-          # An orphan if the instance finished
-          storage.remove_timer(instance_id: instance_id, timer_id: timer_id)
         end
       end
       @resume_wake_event.signal if fired

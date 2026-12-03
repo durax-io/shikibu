@@ -196,6 +196,50 @@ RSpec.describe Shikibu::Storage::SequelStorage do
     end
   end
 
+  describe '#remove_timer_by_id' do
+    let(:instance_id) { 'timer-delete-test-instance' }
+
+    before do
+      storage.save_workflow_definition(
+        workflow_name: 'test_workflow',
+        source_hash: 'abc123',
+        source_code: 'def execute; end'
+      )
+
+      storage.create_instance(
+        instance_id: instance_id,
+        workflow_name: 'test_workflow',
+        source_hash: 'abc123',
+        owner_service: 'test-service',
+        input_data: {}
+      )
+    end
+
+    it 'deletes only the timer row with that primary key' do
+      storage.register_timer(
+        instance_id: instance_id,
+        timer_id: 'timer-row',
+        expires_at: Time.now + 3600
+      )
+      first = storage.db[:workflow_timer_subscriptions].where(instance_id: instance_id).first
+
+      expect(storage.remove_timer_by_id(first[:id])).to be(true)
+      expect(storage.remove_timer_by_id(first[:id])).to be(false)
+
+      storage.register_timer(
+        instance_id: instance_id,
+        timer_id: 'timer-row',
+        expires_at: Time.now + 3600
+      )
+      replacement = storage.db[:workflow_timer_subscriptions].where(instance_id: instance_id).first
+      expect(replacement[:id]).not_to eq(first[:id])
+
+      expect(storage.remove_timer_by_id(first[:id])).to be(false)
+      expect(storage.db[:workflow_timer_subscriptions].where(instance_id: instance_id).first[:id])
+        .to eq(replacement[:id])
+    end
+  end
+
   describe '#publish_message and #get_next_message' do
     it 'publishes and retrieves messages' do
       message_id = storage.publish_message(

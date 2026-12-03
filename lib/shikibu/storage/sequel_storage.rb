@@ -523,6 +523,11 @@ module Shikibu
           .delete
       end
 
+      # Delete one timer row by its primary key; true when that row existed.
+      def remove_timer_by_id(id)
+        @db[:workflow_timer_subscriptions].where(id: id).delete.positive?
+      end
+
       # One timer, if it exists and is due (the same test as find_expired_timers)
       def find_expired_timer(instance_id:, timer_id:)
         now = current_timestamp
