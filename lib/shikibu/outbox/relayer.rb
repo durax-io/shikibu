@@ -60,6 +60,8 @@ module Shikibu
 
         @running = false
         @wake_event&.signal # Wake up if waiting
+        # The join is bounded: a publish still in progress after these 5 seconds
+        # releases the rest of its claimed batch when it returns.
         @thread&.join(5)
         log_info('stopped')
       end
@@ -93,13 +95,23 @@ module Shikibu
 
         log_debug("processing #{events.size} pending outbox events")
 
-        events.each do |event|
-          break unless @running
-
-          publish_event(event)
+        next_index = 0
+        begin
+          while next_index < events.size && @running
+            event = events[next_index]
+            next_index += 1
+            publish_event(event)
+          end
+        ensure
+          release_unattempted_events(events, next_index)
         end
 
         events.size
+      end
+
+      def release_unattempted_events(events, next_index)
+        event_ids = events.drop(next_index).map { |event| event[:event_id] }
+        @storage.release_outbox_events(event_ids) unless event_ids.empty?
       end
 
       def publish_event(event)

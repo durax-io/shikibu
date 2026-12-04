@@ -719,6 +719,13 @@ module Shikibu
         end
       end
 
+      def release_outbox_events(event_ids)
+        return 0 if event_ids.empty?
+
+        events = @db[:outbox_events].where(event_id: event_ids, status: OutboxStatus::PROCESSING)
+        events.update(status: OutboxStatus::PENDING, claimed_at: nil)
+      end
+
       def mark_outbox_published(event_id)
         @db[:outbox_events]
           .where(event_id: event_id)

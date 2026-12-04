@@ -18,7 +18,7 @@ Metrics/BlockLength:
     - 'spec/**/*'
 
 Metrics/ClassLength:
-  Max: 730
+  Max: 740
 
 Metrics/ModuleLength:
   Max: 300
