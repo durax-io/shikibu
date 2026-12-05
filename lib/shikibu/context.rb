@@ -58,6 +58,7 @@ module Shikibu
       @app = app
       @iteration = iteration
       @activity_info = nil
+      @compensation_registrations = Hash.new(0)
     end
 
     # True once an infrastructure error has aborted this run.
@@ -246,14 +247,30 @@ module Shikibu
       @compensations << compensation
 
       # The row id is the compensation entry's durable identity.
-      compensation_id = @storage.push_compensation(
-        instance_id: @instance_id,
-        activity_id: activity_id,
-        activity_name: compensation_name,
-        args: args
-      )
+      compensation_id = stored_compensation_id(activity_id, compensation_name) ||
+                        @storage.push_compensation(
+                          instance_id: @instance_id,
+                          activity_id: activity_id,
+                          activity_name: compensation_name,
+                          args: args
+                        )
       compensation[:id] = compensation_id
       compensation_id
+    end
+
+    # A replay reaches the registrations of earlier runs again. The n-th
+    # registration of an (activity id, compensation name) pair in a run is
+    # the n-th entry stored with that pair; when it is stored already, its id
+    # is returned and nothing is written. Otherwise every replay before a
+    # failure or a cancel would add an entry, and the compensation would run
+    # once per entry.
+    def stored_compensation_id(activity_id, compensation_name)
+      pair = [activity_id, compensation_name]
+      @compensation_registrations[pair] += 1
+      stored = @storage.get_compensations(@instance_id)
+                       .select { |entry| pair == [entry[:activity_id], entry[:activity_name]] }
+                       .sort_by { |entry| entry[:id] }
+      stored[@compensation_registrations[pair] - 1]&.dig(:id)
     end
 
     # Get registered compensations (LIFO order)
