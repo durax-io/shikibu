@@ -61,8 +61,8 @@ module Shikibu
     # that worker runs it.
     # @return [Object, nil] Workflow result or nil if suspended
     def run_new_workflow(instance_id, workflow_class, serialized_input)
-      iteration = storage.max_archived_history_id(instance_id)
-      execute_workflow(instance_id, workflow_class, serialized_input, replaying: false, iteration: iteration)
+      # iteration nil: read under the lock (see read_iteration)
+      execute_workflow(instance_id, workflow_class, serialized_input, replaying: false, iteration: nil)
     end
 
     # Resume a workflow from its current state
@@ -284,6 +284,7 @@ module Shikibu
     def execute_workflow_admitted(instance_id, workflow_class, input, replaying:, history_cache: {}, patch_history: nil,
                                   lock_id: nil, iteration: 0)
       lock_id = run_lock(instance_id, lock_id, workflow_class.lock_timeout)
+      iteration = read_iteration(instance_id, lock_id) if iteration.nil?
       # Heartbeat interrupts the run if the lease is lost (see below).
       heartbeat = start_lock_heartbeat(instance_id, lock_id, workflow_class.lock_timeout, Thread.current)
 
@@ -345,6 +346,17 @@ module Shikibu
       # running: the new owner continues (or the instance terminated).
       handle_lock_lost(instance_id, e)
       nil
+    end
+
+    # A first run reads its iteration once it holds the lock: a query between
+    # storing the instance and taking the lock widens the window in which a
+    # worker claims the instance first. On a storage error the run hands the
+    # lock back and the error reaches the caller, as before the lock.
+    def read_iteration(instance_id, lock_id)
+      storage.max_archived_history_id(instance_id)
+    rescue StandardError
+      storage.release_lock(instance_id, lock_id)
+      raise
     end
 
     # Invoke the workflow body with its input in the thread-local actor
