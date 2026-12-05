@@ -11,6 +11,12 @@ permissions:
   pages: write
   id-token: write
 
+# One Pages deployment at a time: a merge and a version bump pushed seconds
+# apart started two at once, and one of them never got a status and timed out.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
