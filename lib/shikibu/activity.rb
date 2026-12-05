@@ -73,7 +73,7 @@ module Shikibu
           ctx.hooks&.on_activity_start&.call(ctx.instance_id, activity_id, @name, attempt)
 
           phase = :begin
-          result = run_and_record(ctx, activity_id, kwargs) { |reached| phase = reached }
+          result = run_and_record(ctx, activity_id, kwargs, attempt) { |reached| phase = reached }
 
           # Cache for replay
           ctx.cache_result(activity_id, {
@@ -134,10 +134,10 @@ module Shikibu
 
     # Execute and record the result atomically, fenced by the lock epoch
     # (as Workflow#activity does); yields each phase it reaches.
-    def run_and_record(ctx, activity_id, kwargs)
+    def run_and_record(ctx, activity_id, kwargs, attempt)
       ctx.storage.attempt_transaction do
         yield :body
-        res = run_body(ctx, activity_id, kwargs)
+        res = run_body(ctx, activity_id, kwargs, attempt)
         yield :record
         ctx.storage.append_history(
           lock_id: ctx.lock_id,
@@ -150,13 +150,12 @@ module Shikibu
       end
     end
 
-    # Run the activity body with current_activity_id marking it
-    def run_body(ctx, activity_id, kwargs)
-      previous = ctx.current_activity_id
-      ctx.current_activity_id = activity_id
-      @block.call(ctx, **kwargs)
-    ensure
-      ctx.current_activity_id = previous
+    # Run the activity body with current_activity_id and its activity info
+    # marking it.
+    def run_body(ctx, activity_id, kwargs, attempt)
+      ctx.with_activity_execution(activity_id: activity_id, attempt: attempt) do
+        @block.call(ctx, **kwargs)
+      end
     end
 
     # Rebuild a recorded failure as its error class (as Workflow does); a name

@@ -22,7 +22,7 @@ module Shikibu
     KERNEL_STEP_ERRORS_BY_NAME = KERNEL_STEP_ERROR_CODES.keys.to_h { |klass| [klass.name, klass] }.freeze
 
     attr_reader :instance_id, :workflow_name, :worker_id, :lock_id, :storage, :hooks, :last_activity_id,
-                :run_abort_error, :capability_key, :app
+                :run_abort_error, :capability_key, :app, :activity_info, :iteration
     attr_accessor :current_activity_id
 
     def initialize(
@@ -35,7 +35,8 @@ module Shikibu
       replaying: false,
       capability_key: nil,
       patch_decider: nil,
-      app: nil
+      app: nil,
+      iteration: 0
     )
       @instance_id = instance_id
       @workflow_name = workflow_name
@@ -55,6 +56,8 @@ module Shikibu
       @capability_key = capability_key
       @patch_decider = patch_decider
       @app = app
+      @iteration = iteration
+      @activity_info = nil
     end
 
     # True once an infrastructure error has aborted this run.
@@ -165,6 +168,40 @@ module Shikibu
       record_step(step_id, &)
     end
 
+    # Run the block as the body of one activity call or compensation.
+    # The execution marker and the info are restored together, also when the
+    # body raises, so a nested call observes the enclosing call unchanged.
+    def with_activity_execution(activity_id:, attempt:, compensation: false, compensation_id: nil,
+                                current_activity_id: activity_id)
+      info = if compensation
+               ActivityInfo.for_compensation(
+                 instance_id: instance_id,
+                 workflow_name: workflow_name,
+                 activity_id: activity_id,
+                 compensation_id: compensation_id
+               )
+             else
+               ActivityInfo.for_activity(
+                 instance_id: instance_id,
+                 workflow_name: workflow_name,
+                 activity_id: activity_id,
+                 attempt: attempt,
+                 iteration: iteration
+               )
+             end
+
+      previous_activity_id = @current_activity_id
+      previous_activity_info = @activity_info
+      @current_activity_id = current_activity_id
+      @activity_info = info
+      begin
+        yield
+      ensure
+        @current_activity_id = previous_activity_id
+        @activity_info = previous_activity_info
+      end
+    end
+
     # Generate a unique activity ID for deterministic replay
     # @param name [String] Activity name
     # @return [String] Activity ID in format "name:counter"
@@ -201,19 +238,22 @@ module Shikibu
     # @param compensation_name [String] Compensation function name (from registry)
     # @param args [Hash] Arguments for compensation
     def register_compensation(activity_id:, compensation_name:, args:)
-      @compensations << {
+      compensation = {
         activity_id: activity_id,
         compensation_name: compensation_name,
         args: args
       }
+      @compensations << compensation
 
-      # Also persist to storage
-      @storage.push_compensation(
+      # The row id is the compensation entry's durable identity.
+      compensation_id = @storage.push_compensation(
         instance_id: @instance_id,
         activity_id: activity_id,
         activity_name: compensation_name,
         args: args
       )
+      compensation[:id] = compensation_id
+      compensation_id
     end
 
     # Get registered compensations (LIFO order)

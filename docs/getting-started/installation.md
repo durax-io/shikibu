@@ -121,6 +121,23 @@ Shikibu.configure do |config|
 end
 ```
 
+## Worker Polling Options
+
+When constructing an app directly, `workflow_poll_interval` is the base interval in seconds used while polling for resumable workflows, and `max_workflow_poll_interval` is the ceiling for the idle wait:
+
+```ruby
+app = Shikibu::App.new(
+  database_url: ENV['DATABASE_URL'],
+  service_name: 'my-service',
+  workflow_poll_interval: 1.0,
+  max_workflow_poll_interval: 10.0
+)
+```
+
+When a poll finds no resumable workflow, the wait doubles from the base interval up to the ceiling. The default ceiling (`max_workflow_poll_interval: nil`, or a value less than or equal to zero) is `[32 * workflow_poll_interval, 60].min` seconds. A positive ceiling lower than `workflow_poll_interval` is treated as `workflow_poll_interval`.
+
+The wait also includes random jitter of up to 30% of `workflow_poll_interval` (`rand * 0.3 * workflow_poll_interval`), so the longest idle wait is the ceiling plus that jitter. This replaces the former flat jitter of up to 3 seconds. LISTEN/NOTIFY wakes still reset the backoff on PostgreSQL.
+
 ## PostgreSQL LISTEN/NOTIFY
 
 When using PostgreSQL, Shikibu can use LISTEN/NOTIFY for near-instant event delivery instead of polling.

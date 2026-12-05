@@ -104,6 +104,24 @@ module Shikibu
       false
     end
 
+    # Idle workflow-resumption wait before jitter: the base interval doubled
+    # once per consecutive empty poll, up to the ceiling. With no positive
+    # custom ceiling the ceiling is 32 times the base interval, at most 60
+    # seconds. A positive custom ceiling lower than the base interval means
+    # the base interval.
+    def self.resume_backoff(base, ceiling, consecutive_empty)
+      # The exponent is capped only to keep a long idle stretch from building
+      # a huge Integer.
+      exp = [consecutive_empty, 62].min
+      backoff = base * (2**exp)
+      ceiling_limit = if ceiling.nil? || ceiling <= 0
+                        [32 * base, 60].min
+                      else
+                        [ceiling, base].max
+                      end
+      backoff.clamp(..ceiling_limit)
+    end
+
     private
 
     # Generate an epoch-bearing lock-holder identity (worker_id#<random>).
@@ -494,11 +512,8 @@ module Shikibu
     end
 
     def calculate_backoff(consecutive_empty)
-      # Exponential backoff: 2, 4, 8, 16, 32, max 60 seconds + jitter
       base = app.workflow_poll_interval
-      exp = [consecutive_empty, 5].min
-      backoff = base * (2**exp)
-      [backoff, 60].min + (rand * 3)
+      self.class.resume_backoff(base, app.max_workflow_poll_interval, consecutive_empty) + (rand * 0.3 * base)
     end
 
     def interruptible_sleep(seconds)

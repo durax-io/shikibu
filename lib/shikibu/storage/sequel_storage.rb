@@ -420,6 +420,15 @@ module Shikibu
           .map { |row| deserialize_history_event(row) }
       end
 
+      # The largest archived history row id of the instance, or zero when it
+      # has no archived rows. Recur iterations use this fixed, growing value
+      # to tell otherwise identical activity ids apart in idempotency keys.
+      def max_archived_history_id(instance_id)
+        @db[:workflow_history_archive]
+          .where(instance_id: instance_id)
+          .get(Sequel.function(:coalesce, Sequel.function(:max, :id), 0)).to_i
+      end
+
       # Move the instance's history into the archive. Fenced by lock_id when
       # given; rows are copied with bound values (no dialect-specific
       # timestamp literal in an INSERT ... SELECT).

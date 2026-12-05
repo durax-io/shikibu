@@ -61,7 +61,8 @@ module Shikibu
     # that worker runs it.
     # @return [Object, nil] Workflow result or nil if suspended
     def run_new_workflow(instance_id, workflow_class, serialized_input)
-      execute_workflow(instance_id, workflow_class, serialized_input, replaying: false)
+      iteration = storage.max_archived_history_id(instance_id)
+      execute_workflow(instance_id, workflow_class, serialized_input, replaying: false, iteration: iteration)
     end
 
     # Resume a workflow from its current state
@@ -84,6 +85,7 @@ module Shikibu
 
       # Load history and build cache
       history = storage.get_history(instance_id)
+      iteration = storage.max_archived_history_id(instance_id)
       history_cache, patch_history = build_history_cache(history)
 
       execute_workflow(
@@ -93,7 +95,8 @@ module Shikibu
         replaying: true,
         history_cache: history_cache,
         patch_history: patch_history,
-        lock_id: lock_id
+        lock_id: lock_id,
+        iteration: iteration
       )
     end
 
@@ -163,11 +166,14 @@ module Shikibu
       # Execute the compensation (as an activity body, like the in-run path)
       args = comp[:args] || {}
       symbolized_args = args.transform_keys(&:to_sym)
-      ctx.current_activity_id = "compensation:#{comp[:id]}"
-      begin
+      ctx.with_activity_execution(
+        activity_id: comp[:activity_id],
+        attempt: 1,
+        compensation: true,
+        compensation_id: comp[:id],
+        current_activity_id: "compensation:#{comp[:id]}"
+      ) do
         compensation_fn.call(ctx, **symbolized_args)
-      ensure
-        ctx.current_activity_id = nil
       end
 
       # Record success
@@ -233,14 +239,14 @@ module Shikibu
     # instance is set running again first; one that terminated meanwhile
     # (e.g. was cancelled) refuses that write and the run ends at once.
     def execute_workflow(instance_id, workflow_class, input, replaying:, history_cache: {}, patch_history: nil,
-                         lock_id: nil)
+                         lock_id: nil, iteration: 0)
       lock_id = run_lock(instance_id, lock_id, workflow_class.lock_timeout)
       # Heartbeat interrupts the run if the lease is lost (see below).
       heartbeat = start_lock_heartbeat(instance_id, lock_id, workflow_class.lock_timeout, Thread.current)
 
       begin
         storage.update_instance_status(instance_id, Status::RUNNING, lock_id: lock_id) if replaying
-        ctx = build_context(instance_id, workflow_class, lock_id, history_cache, replaying, patch_history)
+        ctx = build_context(instance_id, workflow_class, lock_id, history_cache, replaying, patch_history, iteration)
 
         # Call hooks
         hooks&.on_workflow_start&.call(instance_id, workflow_class.workflow_name, input)
@@ -469,7 +475,8 @@ module Shikibu
       end
     end
 
-    def build_context(instance_id, workflow_class, lock_id, history_cache, replaying, patch_history = nil)
+    def build_context(instance_id, workflow_class, lock_id, history_cache, replaying, patch_history = nil,
+                      iteration = 0)
       WorkflowContext.new(
         instance_id: instance_id,
         workflow_name: workflow_class.workflow_name,
@@ -481,7 +488,8 @@ module Shikibu
         replaying: replaying,
         capability_key: capability_key,
         patch_decider: Patching::PatchDecider.new(patch_history),
-        app: app
+        app: app,
+        iteration: iteration
       )
     end
 

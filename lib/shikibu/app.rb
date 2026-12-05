@@ -24,8 +24,8 @@ module Shikibu
   class App
     attr_reader :storage, :worker_id, :service_name, :hooks, :message_retention_days,
                 :outbox_enabled, :broker_url, :outbox_poll_interval, :outbox_max_retries, :outbox_max_age_hours,
-                :capability_key, :workflow_poll_interval, :message_check_interval, :timer_check_interval,
-                :stale_lock_interval
+                :capability_key, :workflow_poll_interval, :max_workflow_poll_interval, :message_check_interval,
+                :timer_check_interval, :stale_lock_interval
 
     # Create a new Shikibu application
     # @param database_url [String] Database connection URL
@@ -39,6 +39,8 @@ module Shikibu
     # @param outbox_poll_interval [Float] Outbox polling interval in seconds (default: 1.0)
     # @param outbox_max_retries [Integer] Max retries for outbox events (default: 3)
     # @param outbox_max_age_hours [Float, nil] Max age for outbox events in hours (default: nil)
+    # @param max_workflow_poll_interval [Float, nil] Ceiling of the idle workflow poll wait in seconds
+    #   (default: nil, which keeps a ceiling of [32 * workflow_poll_interval, 60].min)
     # rubocop:disable Metrics/ParameterLists
     # @param capability_key [String, nil] Key deriving capability secrets (HMAC-SHA256), so issued
     #   tokens stay out of workflow history. Falls back to a non-empty ENV['DURAX_CAPABILITY_KEY'].
@@ -48,6 +50,7 @@ module Shikibu
                    outbox_enabled: false, broker_url: nil, outbox_poll_interval: 1.0,
                    outbox_max_retries: 3, outbox_max_age_hours: nil, capability_key: nil,
                    workflow_poll_interval: Worker::WORKFLOW_POLL_INTERVAL,
+                   max_workflow_poll_interval: nil,
                    message_check_interval: Worker::MESSAGE_CHECK_INTERVAL,
                    timer_check_interval: Worker::TIMER_CHECK_INTERVAL,
                    stale_lock_interval: Worker::STALE_LOCK_INTERVAL)
@@ -64,6 +67,7 @@ module Shikibu
       @outbox_max_age_hours = outbox_max_age_hours
       @capability_key = [capability_key, ENV.fetch('DURAX_CAPABILITY_KEY', nil)].find { |key| !key.to_s.empty? }
       @workflow_poll_interval = workflow_poll_interval
+      @max_workflow_poll_interval = max_workflow_poll_interval
       @message_check_interval = message_check_interval
       @timer_check_interval = timer_check_interval
       @stale_lock_interval = stale_lock_interval

@@ -279,18 +279,21 @@ module Shikibu
       compensation_fn = Shikibu.get_compensation(compensation_name)
       raise ArgumentError, "Compensation '#{compensation_name}' not registered" if compensation_fn.nil?
 
-      @pending_compensations << {
+      compensation = {
         activity_id: activity_id,
         compensation_name: compensation_name,
         args: args,
         block: proc { compensation_fn.call(ctx, **args) }
       }
+      @pending_compensations << compensation
 
-      ctx.register_compensation(
+      compensation_id = ctx.register_compensation(
         activity_id: activity_id,
         compensation_name: compensation_name,
         args: args
       )
+      compensation[:id] = compensation_id
+      compensation_id
     end
 
     # Convenience methods delegated to context
@@ -399,7 +402,7 @@ module Shikibu
       # Execute compensations in reverse order (LIFO)
       @pending_compensations.reverse.each do |comp|
         db_comp = db_lookup[comp[:activity_id]]
-        compensation_id = db_comp&.dig(:id)
+        compensation_id = comp[:id] || db_comp&.dig(:id)
 
         # Skip if already executed (idempotency)
         next if compensation_id && executed_ids.include?(compensation_id)
@@ -422,13 +425,17 @@ module Shikibu
     def execute_single_compensation(comp, compensation_id)
       # Execute compensation and record result atomically in a transaction
       ctx.storage.transaction do
-        # Mark as in-activity so FS ops are allowed inside compensations
-        prev_activity_id = ctx.current_activity_id
-        ctx.current_activity_id = "compensation:#{compensation_id || comp[:activity_id]}"
-        begin
+        # Mark as in-activity so FS ops are allowed inside compensations,
+        # and expose the compensated call's info to the compensation body.
+        compensation_activity_id = "compensation:#{compensation_id || comp[:activity_id]}"
+        ctx.with_activity_execution(
+          activity_id: comp[:activity_id],
+          attempt: 1,
+          compensation: true,
+          compensation_id: compensation_id,
+          current_activity_id: compensation_activity_id
+        ) do
           comp[:block].call
-        ensure
-          ctx.current_activity_id = prev_activity_id
         end
 
         # Record successful compensation (Romancy/Edda compatible format)
@@ -496,7 +503,7 @@ module Shikibu
           result = if transactional
                      ctx.storage.attempt_transaction do
                        phase = :body
-                       res = with_activity_body(activity_id, &block)
+                       res = with_activity_body(activity_id, attempt, &block)
                        phase = :record
 
                        # Record successful result (atomic with activity execution)
@@ -513,7 +520,7 @@ module Shikibu
                      # record cannot commit, a retry may execute the effects
                      # again, which is the meaning of non-transactional.
                      phase = :body
-                     res = with_activity_body(activity_id, &block)
+                     res = with_activity_body(activity_id, attempt, &block)
                      phase = :record
                      ctx.storage.attempt_transaction do
                        record_activity_completed(
@@ -598,12 +605,8 @@ module Shikibu
       ctx.hooks&.on_activity_failed&.call(ctx.instance_id, activity_id, name, error, attempt)
     end
 
-    def with_activity_body(activity_id)
-      previous = ctx.current_activity_id
-      ctx.current_activity_id = activity_id
-      yield
-    ensure
-      ctx.current_activity_id = previous
+    def with_activity_body(activity_id, attempt, &)
+      ctx.with_activity_execution(activity_id: activity_id, attempt: attempt, &)
     end
 
     def handle_cached_result(activity_id, cached)

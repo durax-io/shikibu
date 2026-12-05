@@ -4,6 +4,7 @@ require_relative 'shikibu/version'
 require_relative 'shikibu/constants'
 require_relative 'shikibu/errors'
 require_relative 'shikibu/retry_policy'
+require_relative 'shikibu/activity_info'
 
 # CloudEvents-native Durable Execution framework for Ruby.
 module Shikibu

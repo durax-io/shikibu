@@ -81,6 +81,45 @@ items = activity :list_items do
 end
 ```
 
+## Activity Info and Idempotency Keys
+
+Inside an activity body, `ctx.activity_info` returns an immutable `Shikibu::ActivityInfo` describing the call that is running. In workflow code it is `nil`. A nested activity runs as part of the outer activity, so it sees the outer call's info unchanged. Compensations also receive activity info.
+
+| Field | Meaning |
+|-------|---------|
+| `instance_id` | Workflow instance ID |
+| `workflow_name` | Workflow name |
+| `activity_id` | The activity call's ID, such as `"charge_payment:1"`. In a compensation, the ID of the activity call it compensates |
+| `attempt` | The 1-based attempt number of this execution of the call. A retry adds one; a later run that executes the call again starts at 1 again. Always 1 in a compensation |
+| `compensation` | `true` while a compensation runs |
+| `idempotency_key` | A stable key suitable for an external system's idempotency support |
+
+The idempotency key is the same for every retry of one activity call and for every execution of that call, including when a crashed or stopped run causes the body to run again on any worker. It is different for another activity call, for the same activity ID in another `recur` iteration, for another instance, and for a compensation entry. A compensation's key is stable every time that compensation entry runs.
+
+Pass the key to systems that can deduplicate a repeated request:
+
+```ruby
+result = activity :charge_payment do
+  info = ctx.activity_info
+  uri = URI('https://payments.example.com/charges')
+  request = Net::HTTP::Post.new(uri)
+  request['Idempotency-Key'] = info.idempotency_key
+  request['Content-Type'] = 'application/json'
+  request.body = JSON.generate(order_id: order_id, amount: amount)
+
+  response = Net::HTTP.start(uri.hostname, uri.port, use_ssl: true) do |http|
+    http.request(request)
+  end
+  raise "payment failed: #{response.code}" unless response.is_a?(Net::HTTPSuccess)
+
+  JSON.parse(response.body, symbolize_names: true)
+end
+```
+
+Shikibu does not deduplicate the activity's effects itself. If a run is lost after the external call succeeds but before Shikibu records the activity result, the body runs again with the same key. The called system must honour the key (for example by supporting an `Idempotency-Key` header or a unique request ID) for the second call not to apply the effect twice.
+
+The key is a lowercase hexadecimal SHA-256 digest. For an activity it is derived from `["shikibu.activity.v1", instance_id, iteration, activity_id]`; for a compensation it is derived from `["shikibu.compensation.v1", instance_id, compensation_id]`, where `compensation_id` is the compensation row ID. `iteration` is fixed while one `recur` iteration runs and changes after a recur archives that iteration's history, so the same activity ID in two iterations produces different keys.
+
 ## Calling an Activity from Another Activity
 
 An activity can call another activity. The nested call is not a separate activity. It runs directly as part of the outer activity. If the outer attempt has a transaction, the nested call uses it too.
