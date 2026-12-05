@@ -25,7 +25,7 @@ module Shikibu
     attr_reader :storage, :worker_id, :service_name, :hooks, :message_retention_days,
                 :outbox_enabled, :broker_url, :outbox_poll_interval, :outbox_max_retries, :outbox_max_age_hours,
                 :capability_key, :workflow_poll_interval, :max_workflow_poll_interval, :message_check_interval,
-                :timer_check_interval, :stale_lock_interval
+                :timer_check_interval, :stale_lock_interval, :shutdown_drain_timeout, :exclusive_worker_id
 
     # Create a new Shikibu application
     # @param database_url [String] Database connection URL
@@ -41,6 +41,8 @@ module Shikibu
     # @param outbox_max_age_hours [Float, nil] Max age for outbox events in hours (default: nil)
     # @param max_workflow_poll_interval [Float, nil] Ceiling of the idle workflow poll wait in seconds
     #   (default: nil, which keeps a ceiling of [32 * workflow_poll_interval, 60].min)
+    # @param shutdown_drain_timeout [Numeric] Seconds shutdown waits for admitted runs to end (default: 0)
+    # @param exclusive_worker_id [String, nil] Worker ID exclusively owned by this running app (default: nil)
     # rubocop:disable Metrics/ParameterLists
     # @param capability_key [String, nil] Key deriving capability secrets (HMAC-SHA256), so issued
     #   tokens stay out of workflow history. Falls back to a non-empty ENV['DURAX_CAPABILITY_KEY'].
@@ -53,7 +55,10 @@ module Shikibu
                    max_workflow_poll_interval: nil,
                    message_check_interval: Worker::MESSAGE_CHECK_INTERVAL,
                    timer_check_interval: Worker::TIMER_CHECK_INTERVAL,
-                   stale_lock_interval: Worker::STALE_LOCK_INTERVAL)
+                   stale_lock_interval: Worker::STALE_LOCK_INTERVAL,
+                   shutdown_drain_timeout: 0, exclusive_worker_id: nil)
+      validate_exclusive_worker_id!(exclusive_worker_id)
+
       @database_url = database_url
       @service_name = service_name
       @auto_migrate = auto_migrate
@@ -71,9 +76,15 @@ module Shikibu
       @message_check_interval = message_check_interval
       @timer_check_interval = timer_check_interval
       @stale_lock_interval = stale_lock_interval
-      @worker_id = Locking.generate_worker_id(service_name)
+      @shutdown_drain_timeout = shutdown_drain_timeout
+      @exclusive_worker_id = exclusive_worker_id
+      @worker_id = exclusive_worker_id || Locking.generate_worker_id(service_name)
       @registered_workflows = {}
       @running = false
+      @stopping = false
+      @run_admission_mutex = Mutex.new
+      @runs_in_progress = 0
+      @runs_empty = ConditionVariable.new
       @worker = nil
       @notify_listener = nil
       @linked_cancel_shutdown = false
@@ -121,6 +132,9 @@ module Shikibu
     def start
       return if @running
 
+      @run_admission_mutex.synchronize { @stopping = false }
+      release_exclusive_worker_locks if @exclusive_worker_id
+
       @running = true
 
       @worker = Worker.new(self)
@@ -134,11 +148,18 @@ module Shikibu
       @worker.start
     end
 
-    # Gracefully shutdown the application
+    # Gracefully shutdown the application. Shutdown is also meaningful for
+    # an app that never started its worker: first runs admitted in web
+    # request threads count here too.
     def shutdown
-      @linked_cancel_shutdown = true
-      return unless @running
+      @run_admission_mutex.synchronize { @stopping = true }
 
+      wait_for_runs_to_finish(@shutdown_drain_timeout) if @shutdown_drain_timeout.positive?
+
+      # Runs that end in the drain keep their ordinary post-run work,
+      # including linked-child cancellation retries. Only then does shutdown
+      # cut those background retries off.
+      @linked_cancel_shutdown = true
       @running = false
       @worker&.stop
       @notify_listener&.stop
@@ -151,6 +172,34 @@ module Shikibu
     # Check if app is running
     def running?
       @running
+    end
+
+    # True once shutdown has begun. This is independent of running?: a
+    # web-only process never started its worker but is not stopping until
+    # shutdown is called.
+    def stopping?
+      @run_admission_mutex.synchronize { @stopping }
+    end
+
+    # Admit one run and count it until finish_run. The flag and the counter
+    # are updated under one mutex: once shutdown sets the flag, no admission
+    # can slip past it, and every admission ordered before it is in the count
+    # the drain waits on. Internal; used by ReplayEngine.
+    def admit_run
+      @run_admission_mutex.synchronize do
+        return false if @stopping
+
+        @runs_in_progress += 1
+        true
+      end
+    end
+
+    # End one admitted run. Internal; used by ReplayEngine.
+    def finish_run
+      @run_admission_mutex.synchronize do
+        @runs_in_progress -= 1
+        @runs_empty.broadcast if @runs_in_progress.zero?
+      end
     end
 
     # Start a new workflow
@@ -467,6 +516,35 @@ module Shikibu
     end
 
     private
+
+    def validate_exclusive_worker_id!(worker_id)
+      return if worker_id.nil?
+      raise ArgumentError, 'exclusive_worker_id must be a String' unless worker_id.is_a?(String)
+      raise ArgumentError, 'exclusive_worker_id cannot be empty' if worker_id.empty?
+      return unless worker_id.include?('#')
+
+      raise ArgumentError, "exclusive_worker_id must not contain '#'"
+    end
+
+    def release_exclusive_worker_locks
+      released = @storage.release_locks_of_worker(@worker_id, system_locks: ['shikibu_leader'])
+      return unless released.positive?
+
+      warn "[Shikibu::App] INFO: Released #{released} workflow instance lock(s) for exclusive worker #{@worker_id}"
+    end
+
+    def wait_for_runs_to_finish(timeout)
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+      @run_admission_mutex.synchronize do
+        while @runs_in_progress.positive?
+          remaining = deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          return false if remaining <= 0
+
+          @runs_empty.wait(@run_admission_mutex, remaining)
+        end
+        true
+      end
+    end
 
     # A recurred iteration must start at once: schedule-control answers are
     # published at the start of that next iteration. Take a fresh lock, mark

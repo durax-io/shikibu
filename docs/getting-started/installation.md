@@ -138,6 +138,51 @@ When a poll finds no resumable workflow, the wait doubles from the base interval
 
 The wait also includes random jitter of up to 30% of `workflow_poll_interval` (`rand * 0.3 * workflow_poll_interval`), so the longest idle wait is the ceiling plus that jitter. This replaces the former flat jitter of up to 3 seconds. LISTEN/NOTIFY wakes still reset the backoff on PostgreSQL.
 
+## Shutdown and Worker Identity
+
+`shutdown` first stops admitting new workflow runs. A run already admitted is not killed: an activity already executing finishes and is recorded, but the run stops before its next activity or recorded kernel step that is not already answered by history. The instance is left `running` and unlocked for another worker. Registering a `receive`, `wait_event`, task wait or timer is still allowed, so the run can suspend durably instead.
+
+`shutdown_drain_timeout` is the number of seconds `shutdown` waits for admitted runs to reach one of those endpoints before worker threads are joined and storage is closed. The default is `0`: no drain wait beyond the worker's ordinary joins.
+
+```ruby
+app = Shikibu::App.new(
+  database_url: ENV['DATABASE_URL'],
+  service_name: 'my-service',
+  shutdown_drain_timeout: 10
+)
+```
+
+While shutdown is in progress, `start_workflow` still stores the new instance as `running` and returns its ID, but does not start its first run in the caller. Another worker can claim and run it.
+
+An activity can poll `ctx.stop_requested?` to finish the unit of work it is currently performing:
+
+```ruby
+activity :import_rows do
+  rows.each do |row|
+    break if ctx.stop_requested?
+
+    import_row(row)
+  end
+  { imported: true } # recording this result ends the activity cleanly
+end
+```
+
+Use it only inside activity bodies. Workflow code outside activities must not branch on `stop_requested?`: a later replay is not shutting down and would take a different path, which violates deterministic replay.
+
+`exclusive_worker_id` sets the worker ID to a value that exactly one running app may use at a time. At `start`, before the worker begins, the app releases the instance locks an earlier process with that ID left and deletes its leader lock, without waiting for their leases:
+
+```ruby
+app = Shikibu::App.new(
+  database_url: ENV['DATABASE_URL'],
+  service_name: 'my-service',
+  exclusive_worker_id: ENV['POD_NAME'] # set from metadata.name through the Kubernetes Downward API
+)
+```
+
+Suitable values are a Kubernetes pod name passed through the Downward API as `metadata.name`, or a Fly Machine ID from `FLY_MACHINE_ID`. Unsuitable values are a service name shared by replicas, the hostname of a pod using `hostNetwork` (several pods can share it), or one ID used by two apps in the same process. Kubernetes upholds the one-running-pod promise except when a pod is force-deleted while its node is unreachable.
+
+If two running apps do use the same ID, the later one takes the earlier one's locks. The earlier run's fenced writes then fail with lock loss, so it cannot apply stale results. Use an exclusive ID only when the platform really prevents that overlap.
+
 ## PostgreSQL LISTEN/NOTIFY
 
 When using PostgreSQL, Shikibu can use LISTEN/NOTIFY for near-instant event delivery instead of polling.

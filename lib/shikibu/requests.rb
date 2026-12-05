@@ -81,13 +81,15 @@ module Shikibu
     # Publish accepted unless the reply channel already holds any message:
     # the request is then a duplicate and must be skipped.
     def accept(ctx, reply)
-      ctx.step('shikibu.accept_request') do
-        messages = ctx.storage.channel_messages_after(reply, 0)
-        if messages.empty?
-          publish_reply(ctx, reply, { 'state' => 'accepted' })
-          true
-        else
-          false
+      ctx.with_durable_wait_registration do
+        ctx.step('shikibu.accept_request') do
+          messages = ctx.storage.channel_messages_after(reply, 0)
+          if messages.empty?
+            publish_reply(ctx, reply, { 'state' => 'accepted' })
+            true
+          else
+            false
+          end
         end
       end
     end

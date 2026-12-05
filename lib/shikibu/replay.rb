@@ -105,20 +105,26 @@ module Shikibu
     # @param instance_id [String] Instance ID
     # @return [nil]
     def resume_compensating_workflow(instance_id, lock_id: nil)
-      # Acquire lock (or continue the caller's claimed epoch)
-      lock_id = run_lock(instance_id, lock_id, 300)
+      return nil unless admit_run(instance_id, lock_id)
 
       begin
-        execute_compensations_from_db(instance_id, lock_id)
+        # Acquire lock (or continue the caller's claimed epoch)
+        lock_id = run_lock(instance_id, lock_id, 300)
 
-        # Clear compensations and update status
-        storage.clear_compensations(instance_id)
-        storage.update_instance_status(instance_id, Status::FAILED, lock_id: lock_id)
+        begin
+          execute_compensations_from_db(instance_id, lock_id)
 
-        nil
+          # Clear compensations and update status
+          storage.clear_compensations(instance_id)
+          storage.update_instance_status(instance_id, Status::FAILED, lock_id: lock_id)
+
+          nil
+        ensure
+          storage.release_lock(instance_id, lock_id)
+          notify_after_run(instance_id)
+        end
       ensure
-        storage.release_lock(instance_id, lock_id)
-        notify_after_run(instance_id)
+        finish_run_admission
       end
     end
 
@@ -129,7 +135,8 @@ module Shikibu
       compensations = storage.get_compensations(instance_id)
       instance = storage.get_instance(instance_id)
       ctx = WorkflowContext.new(instance_id: instance_id, workflow_name: instance&.dig(:workflow_name),
-                                worker_id: worker_id, lock_id: lock_id, storage: storage, hooks: hooks)
+                                worker_id: worker_id, lock_id: lock_id, storage: storage, hooks: hooks,
+                                app: app)
 
       # Get already executed compensation IDs from history (idempotency)
       history = storage.get_history(instance_id)
@@ -235,11 +242,47 @@ module Shikibu
       Thread.current[:shikibu_workflow_context] = previous_workflow_context
     end
 
+    # Admit one run under the app's shutdown gate. A caller-held claim is
+    # handed back when the run cannot start; releasing by identity is a no-op
+    # when the caller already did so.
+    def admit_run(instance_id, lock_id = nil)
+      return true unless app
+      return true if app.admit_run
+
+      storage.release_lock(instance_id, lock_id) if lock_id
+      false
+    end
+
+    def finish_run_admission
+      app&.finish_run
+    end
+
+    # Run admission wraps the whole execution, including post-run handling:
+    # the drain does not return between the outcome commit and its DOWNs,
+    # linked-child cancellations or immediate schedule restart.
+    def execute_workflow(instance_id, workflow_class, input, replaying:, history_cache: {}, patch_history: nil,
+                         lock_id: nil, iteration: 0)
+      return nil unless admit_run(instance_id, lock_id)
+
+      begin
+        execute_workflow_admitted(
+          instance_id, workflow_class, input,
+          replaying: replaying,
+          history_cache: history_cache,
+          patch_history: patch_history,
+          lock_id: lock_id,
+          iteration: iteration
+        )
+      ensure
+        finish_run_admission
+      end
+    end
+
     # Run (or replay) the workflow under the instance lock. A resumed
     # instance is set running again first; one that terminated meanwhile
     # (e.g. was cancelled) refuses that write and the run ends at once.
-    def execute_workflow(instance_id, workflow_class, input, replaying:, history_cache: {}, patch_history: nil,
-                         lock_id: nil, iteration: 0)
+    def execute_workflow_admitted(instance_id, workflow_class, input, replaying:, history_cache: {}, patch_history: nil,
+                                  lock_id: nil, iteration: 0)
       lock_id = run_lock(instance_id, lock_id, workflow_class.lock_timeout)
       # Heartbeat interrupts the run if the lease is lost (see below).
       heartbeat = start_lock_heartbeat(instance_id, lock_id, workflow_class.lock_timeout, Thread.current)

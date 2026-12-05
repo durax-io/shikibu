@@ -355,5 +355,7 @@ end
 1. **Use PostgreSQL in production** for distributed workers and LISTEN/NOTIFY
 2. **Run separate worker processes** instead of threading in web processes
 3. **Monitor worker health** with a process manager (systemd, Kubernetes, etc.)
-4. **Version workflow names** when making breaking changes
-5. **Keep workflows focused** - delegate complex logic to service objects
+4. **Configure a shutdown drain** with `shutdown_drain_timeout` so in-flight activities can finish at a safe boundary; use `ctx.stop_requested?` inside long-running activity bodies
+5. **Use `exclusive_worker_id` only for a truly singular machine identity**, such as a Kubernetes pod name from the Downward API (`metadata.name`) or `FLY_MACHINE_ID` on Fly. Never use a service name shared by replicas or a hostname shared through `hostNetwork`; overlapping use lets the newer app take the older app's locks, after which fencing rejects the older app's writes
+6. **Version workflow names** when making breaking changes
+7. **Keep workflows focused** - delegate complex logic to service objects

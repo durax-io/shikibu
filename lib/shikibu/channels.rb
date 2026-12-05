@@ -433,10 +433,12 @@ module Shikibu
 
       # subscribe is no step of its own; a channel that can be someone's
       # direct channel gets a recorded privacy check, so a refusal replays.
+      # The check is part of registering a wait, so it still runs once
+      # shutdown has begun.
       def guard_direct_channel(ctx, channel)
         return unless channel.include?(':')
 
-        Shikibu.deterministic_step(ctx, "subscribe:#{channel}") do
+        Shikibu.wait_registration_step(ctx, "subscribe:#{channel}") do
           enforce_direct_privacy(ctx, channel)
           nil
         end

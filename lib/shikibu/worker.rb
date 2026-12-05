@@ -10,12 +10,16 @@ module Shikibu
     MESSAGE_CLEANUP_INTERVAL = 3600 # 1 hour
     DEFAULT_MESSAGE_RETENTION_DAYS = 7
 
-    attr_reader :app, :storage, :worker_id, :resume_wake_event, :message_wake_event, :outbox_wake_event
+    attr_reader :app, :storage, :worker_id, :leader_lock_id, :resume_wake_event, :message_wake_event, :outbox_wake_event
 
     def initialize(app)
       @app = app
       @storage = app.storage
       @worker_id = app.worker_id
+      # SEMANTICS §1: the leader lock holder is unique to this process even
+      # when worker_id is a configured, exclusive identity shared with a
+      # restarted predecessor. Instance-lock identities have the same shape.
+      @leader_lock_id = new_lock_identity(worker_id)
       @running = false
       @threads = []
       @is_leader = false
@@ -137,6 +141,11 @@ module Shikibu
 
       while @running
         begin
+          if app.stopping?
+            @resume_wake_event.wait(0.1)
+            next
+          end
+
           ran_count = 0
 
           10.times do
@@ -194,7 +203,7 @@ module Shikibu
     def run_leader_election
       while @running
         begin
-          acquired = storage.try_acquire_system_lock('shikibu_leader', worker_id, timeout: 30)
+          acquired = storage.try_acquire_system_lock('shikibu_leader', leader_lock_id, timeout: 30)
 
           if acquired && !@is_leader
             @is_leader = true
@@ -204,7 +213,7 @@ module Shikibu
             stop_leader_tasks
           elsif acquired
             # Refresh lock
-            storage.refresh_system_lock('shikibu_leader', worker_id, timeout: 30)
+            storage.refresh_system_lock('shikibu_leader', leader_lock_id, timeout: 30)
           end
 
           interruptible_sleep(10 + (rand * 3))
@@ -222,7 +231,7 @@ module Shikibu
 
     # Release the leader lease, logging rather than raising during shutdown.
     def release_leader_lock
-      storage.release_system_lock('shikibu_leader', worker_id)
+      storage.release_system_lock('shikibu_leader', leader_lock_id)
     rescue StandardError => e
       log_error('leader_lock_release', e)
     end

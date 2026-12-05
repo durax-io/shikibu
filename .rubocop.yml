@@ -18,7 +18,8 @@ Metrics/BlockLength:
     - 'spec/**/*'
 
 Metrics/ClassLength:
-  Max: 740
+  # release_locks_of_worker and its identity matching added 36 counted lines.
+  Max: 776
 
 Metrics/ModuleLength:
   Max: 300

@@ -118,6 +118,23 @@ end
 
 Shikibu does not deduplicate the activity's effects itself. If a run is lost after the external call succeeds but before Shikibu records the activity result, the body runs again with the same key. The called system must honour the key (for example by supporting an `Idempotency-Key` header or a unique request ID) for the second call not to apply the effect twice.
 
+## Cooperative Shutdown Inside Activities
+
+When `app.shutdown` begins, an activity already running is allowed to finish and have its result recorded. Long-running activity bodies can cooperate by checking `ctx.stop_requested?` at a safe boundary:
+
+```ruby
+activity :sync_accounts do
+  accounts.each do |account|
+    break if ctx.stop_requested?
+
+    sync_account(account) # one externally atomic unit
+  end
+  { synced: true }
+end
+```
+
+Do not branch on `ctx.stop_requested?` in workflow code outside an activity. Workflow code is replayed later, when the worker is not shutting down, and a different branch would not be deterministic.
+
 The key is a lowercase hexadecimal SHA-256 digest. For an activity it is derived from `["shikibu.activity.v1", instance_id, iteration, activity_id]`; for a compensation it is derived from `["shikibu.compensation.v1", instance_id, compensation_id]`, where `compensation_id` is the compensation row ID. `iteration` is fixed while one `recur` iteration runs and changes after a recur archives that iteration's history, so the same activity ID in two iterations produces different keys.
 
 ## Calling an Activity from Another Activity

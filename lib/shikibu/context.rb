@@ -59,11 +59,39 @@ module Shikibu
       @iteration = iteration
       @activity_info = nil
       @compensation_registrations = Hash.new(0)
+      @durable_wait_registration = false
     end
 
     # True once an infrastructure error has aborted this run.
     def run_aborted?
       !@run_abort_error.nil?
+    end
+
+    # True once the app that admitted this run has begun shutting down.
+    # Activity bodies may use this to finish their current unit of work.
+    # Workflow code must not branch on it: a replay is not shutting down and
+    # would take another path, breaking deterministic replay.
+    def stop_requested?
+      !!@app&.stopping?
+    end
+
+    # Abort the run when shutdown began and this is not a step belonging to
+    # durable-wait registration.
+    def raise_if_stopping_new_work!
+      return unless stop_requested?
+      return if @durable_wait_registration
+
+      abort_run!(WorkerStoppingError.new('worker is stopping'))
+    end
+
+    # Marks the deterministic steps a durable wait runs while deciding and
+    # registering itself (used by task waits). Internal kernel API.
+    def with_durable_wait_registration
+      previous = @durable_wait_registration
+      @durable_wait_registration = true
+      yield
+    ensure
+      @durable_wait_registration = previous
     end
 
     # Raise the run's abort error again. Every primitive starts here so a
@@ -166,6 +194,7 @@ module Shikibu
         return replay_step(get_cached_result(step_id))
       end
 
+      raise_if_stopping_new_work!
       record_step(step_id, &)
     end
 
@@ -506,6 +535,14 @@ module Shikibu
     return yield unless ctx.is_a?(WorkflowContext)
 
     ctx.step(name, &)
+  end
+
+  # A deterministic step that belongs to registering a durable wait: it still
+  # runs once shutdown has begun, so the run can suspend instead of aborting.
+  def self.wait_registration_step(ctx, name, &)
+    return yield unless ctx.is_a?(WorkflowContext)
+
+    ctx.with_durable_wait_registration { ctx.step(name, &) }
   end
 
   def self.receive_timeout_deadline(timeout, deadline = nil)

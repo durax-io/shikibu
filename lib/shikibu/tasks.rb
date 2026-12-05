@@ -126,26 +126,28 @@ module Shikibu
     # Raises TaskNotFoundError for unknown IDs, MessageTimeoutError on
     # timeout.
     def wait_task(ctx, task_id, timeout: nil)
-      task = poll_task(ctx, task_id)
-      raise TaskNotFoundError, task_id if task.nil?
-      return task if TERMINAL_STATES.include?(task[:state])
-
-      notify_ch = tasks_channel(task[:channel])
-      deadline = wait_deadline(ctx, timeout)
-      # Subscribe before polling: a later state change then wakes the receive
-      Channels.subscribe(ctx, notify_ch, mode: :broadcast)
-      loop do
+      durable_wait_registration(ctx) do
         task = poll_task(ctx, task_id)
         raise TaskNotFoundError, task_id if task.nil?
         return task if TERMINAL_STATES.include?(task[:state])
 
-        begin
-          Channels.receive(ctx, notify_ch, timeout: remaining_seconds(deadline))
-        rescue MessageTimeoutError
+        notify_ch = tasks_channel(task[:channel])
+        deadline = wait_deadline(ctx, timeout)
+        # Subscribe before polling: a later state change then wakes the receive
+        Channels.subscribe(ctx, notify_ch, mode: :broadcast)
+        loop do
           task = poll_task(ctx, task_id)
-          return task if task && TERMINAL_STATES.include?(task[:state])
+          raise TaskNotFoundError, task_id if task.nil?
+          return task if TERMINAL_STATES.include?(task[:state])
 
-          raise MessageTimeoutError.new(notify_ch, timeout)
+          begin
+            Channels.receive(ctx, notify_ch, timeout: remaining_seconds(deadline))
+          rescue MessageTimeoutError
+            task = poll_task(ctx, task_id)
+            return task if task && TERMINAL_STATES.include?(task[:state])
+
+            raise MessageTimeoutError.new(notify_ch, timeout)
+          end
         end
       end
     end
@@ -153,22 +155,33 @@ module Shikibu
     # Block until any task on channel reaches a terminal state (earliest
     # done, else earliest failed). MessageTimeoutError on timeout.
     def wait_any_task(ctx, channel, timeout: nil)
-      notify_ch = tasks_channel(channel)
-      deadline = wait_deadline(ctx, timeout)
-      Channels.subscribe(ctx, notify_ch, mode: :broadcast)
-      loop do
-        task = poll_terminal_task(ctx, channel)
-        return task unless task.nil?
-
-        begin
-          Channels.receive(ctx, notify_ch, timeout: remaining_seconds(deadline))
-        rescue MessageTimeoutError
+      durable_wait_registration(ctx) do
+        notify_ch = tasks_channel(channel)
+        deadline = wait_deadline(ctx, timeout)
+        Channels.subscribe(ctx, notify_ch, mode: :broadcast)
+        loop do
           task = poll_terminal_task(ctx, channel)
           return task unless task.nil?
 
-          raise MessageTimeoutError.new(notify_ch, timeout)
+          begin
+            Channels.receive(ctx, notify_ch, timeout: remaining_seconds(deadline))
+          rescue MessageTimeoutError
+            task = poll_terminal_task(ctx, channel)
+            return task unless task.nil?
+
+            raise MessageTimeoutError.new(notify_ch, timeout)
+          end
         end
       end
+    end
+
+    # The polls, deadline and subscription of a durable task wait are part
+    # of registering that wait. They still run when shutdown begins, so the
+    # run can suspend instead of aborting at its first uncached poll.
+    def durable_wait_registration(ctx, &)
+      return yield unless ctx.is_a?(WorkflowContext)
+
+      ctx.with_durable_wait_registration(&)
     end
 
     # Recorded status poll of one task (nil if unknown)

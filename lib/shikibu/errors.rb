@@ -79,6 +79,10 @@ module Shikibu
   class RunAbortedError < Exception # rubocop:disable Lint/InheritException -- rescue StandardError must not catch it
   end
 
+  # The worker is shutting down, so a run must not begin new work. A run
+  # aborted for this reason carries this error as the RunAbortedError cause.
+  class WorkerStoppingError < Error; end
+
   # Raised when a fenced write detects the lock epoch is no longer held
   class LockLostError < Error
     def initialize(instance_id, message = nil)

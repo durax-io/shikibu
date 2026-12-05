@@ -44,8 +44,10 @@ module Shikibu
         @ctx.storage.unsubscribe_from_channel(instance_id: @ctx.instance_id, channel: physical_channel)
         @ctx.direct_subscriptions.delete(@channel)
 
-        outcome = @ctx.step('shikibu.child_result') do
-          Children.read_child_outcome(@ctx, @instance_id)
+        outcome = @ctx.with_durable_wait_registration do
+          @ctx.step('shikibu.child_result') do
+            Children.read_child_outcome(@ctx, @instance_id)
+          end
         end
         @output, @error = Children.decode_child_outcome(@instance_id, outcome, @workflow_class)
         @done = true

@@ -830,6 +830,33 @@ module Shikibu
         affected.positive?
       end
 
+      # Release every instance lease held under an identity of worker_id, and
+      # delete the named system locks held under one. The identities are the
+      # shapes Shikibu writes: worker_id#<16 hex>, worker_id#cancel-<16 hex>
+      # and worker_id#restart-<16 hex>. Matching is by exact prefix and exact
+      # length in characters, never LIKE: worker ids may contain LIKE
+      # metacharacters, and MySQL's default collation must not equate holders
+      # that differ only in case or accents. Returns the number of instance rows.
+      def release_locks_of_worker(worker_id, system_locks: [])
+        identity = worker_identity_condition(worker_id)
+        transaction do
+          released = @db[:workflow_instances]
+                     .where(framework: FRAMEWORK)
+                     .where(identity)
+                     .update(
+                       locked_by: nil,
+                       locked_at: nil,
+                       lock_expires_at: nil,
+                       lock_timeout_seconds: nil,
+                       updated_at: current_timestamp
+                     )
+          system_locks.each do |lock_name|
+            @db[:system_locks].where(lock_name: lock_name).where(identity).delete
+          end
+          released
+        end
+      end
+
       # ============================================
       # Notifications (PostgreSQL LISTEN/NOTIFY)
       # ============================================
@@ -842,6 +869,27 @@ module Shikibu
       end
 
       private
+
+      def worker_identity_condition(worker_id)
+        shapes = [
+          ["#{worker_id}#", worker_id.length + 17],
+          ["#{worker_id}#cancel-", worker_id.length + 24],
+          ["#{worker_id}#restart-", worker_id.length + 25]
+        ]
+        shapes.map { |prefix, exact_length| worker_identity_shape_condition(prefix, exact_length) }
+              .reduce { |combined, condition| Sequel.|(combined, condition) }
+      end
+
+      def worker_identity_shape_condition(prefix, exact_length)
+        prefix_condition = if mysql?
+                             Sequel.lit('CAST(SUBSTR(locked_by, 1, ?) AS BINARY) = CAST(? AS BINARY)',
+                                        prefix.length, prefix)
+                           else
+                             Sequel.lit('SUBSTR(locked_by, 1, ?) = ?', prefix.length, prefix)
+                           end
+        length_function = mysql? ? 'CHAR_LENGTH' : 'LENGTH'
+        Sequel.&(prefix_condition, Sequel.lit("#{length_function}(locked_by) = ?", exact_length))
+      end
 
       def resumable_claim_dataset(status:, limit:, workflow_names:)
         dataset = @db[:workflow_instances]

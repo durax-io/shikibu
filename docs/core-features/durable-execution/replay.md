@@ -73,6 +73,10 @@ Worker 2 (picks up after event):
   activity :complete_order -> EXECUTES
 ```
 
+## Shutdown Aborts
+
+When shutdown begins, replayed history is still consumed normally, but an activity or recorded kernel step not answered by history does not start. The run is aborted like an infrastructure abort: it is not completed, failed or compensated, its lock is released, and the instance remains `running` for another worker. Durable waits (`receive`, `wait_event`, task waits and timers) may still register so the instance can suspend instead.
+
 ## Determinism Requirements
 
 Workflow code must be **deterministic** - the same inputs and history must produce the same execution path.

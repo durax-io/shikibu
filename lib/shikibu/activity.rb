@@ -47,6 +47,10 @@ module Shikibu
         raise reconstruct_error(cached)
       end
 
+      # A stopping worker finishes the activity already in progress, but an
+      # activity call history cannot answer does not start.
+      ctx.raise_if_stopping_new_work!
+
       # Execute with retry
       execute_with_retry(ctx, activity_id, kwargs)
     end
