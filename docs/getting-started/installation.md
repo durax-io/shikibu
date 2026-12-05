@@ -138,6 +138,8 @@ When a poll finds no resumable workflow, the wait doubles from the base interval
 
 The wait also includes random jitter of up to 30% of `workflow_poll_interval` (`rand * 0.3 * workflow_poll_interval`), so the longest idle wait is the ceiling plus that jitter. This replaces the former flat jitter of up to 3 seconds. LISTEN/NOTIFY wakes still reset the backoff on PostgreSQL.
 
+A run that aborts (a storage error or a lost lock; it records no outcome) leaves its instance `running`. The worker that ran it locks the instance for one `workflow_poll_interval` before it lets the instance be claimed again, so a cause that persists does not rerun it back to back. Shutdown lets such an instance go at once.
+
 ## Shutdown and Worker Identity
 
 `shutdown` first stops admitting new workflow runs. A run already admitted is not killed: an activity already executing finishes and is recorded, but the run stops before its next activity or recorded kernel step that is not already answered by history. The instance is left `running` and unlocked for another worker. Registering a `receive`, `wait_event`, task wait or timer is still allowed, so the run can suspend durably instead.

@@ -232,6 +232,18 @@ module Shikibu
       )
     end
 
+    # Run block, and report whether a run of instance_id in this thread ended
+    # in an abort: no outcome recorded, the instance left running and
+    # unlocked. The worker holds such an instance back for a poll interval.
+    def self.run_aborted?(instance_id)
+      previous = Thread.current[:shikibu_aborted_run]
+      Thread.current[:shikibu_aborted_run] = nil
+      yield
+      Thread.current[:shikibu_aborted_run] == instance_id
+    ensure
+      Thread.current[:shikibu_aborted_run] = previous
+    end
+
     private
 
     def with_current_workflow_context(ctx)
@@ -328,10 +340,11 @@ module Shikibu
         # workflow has a chance to return it. Keep the same diagnostic the
         # direct lock-loss path emits.
         lock_error = lock_loss_in_cause(e)
-        handle_lock_lost(instance_id, lock_error) if lock_error
+        lock_error ? handle_lock_lost(instance_id, lock_error) : note_aborted_run(instance_id)
         nil # infrastructure abort: no completion, failure status, or compensations
       rescue StandardError => e
         if ctx&.run_aborted?
+          note_aborted_run(instance_id)
           nil # workflow code rescued/reshaped the abort; still no failure handling
         else
           handle_failure(instance_id, workflow_class, workflow, e, lock_id)
@@ -346,6 +359,11 @@ module Shikibu
       # running: the new owner continues (or the instance terminated).
       handle_lock_lost(instance_id, e)
       nil
+    end
+
+    # Tell run_aborted? (in this thread) that the run of instance_id aborted.
+    def note_aborted_run(instance_id)
+      Thread.current[:shikibu_aborted_run] = instance_id
     end
 
     # A first run reads its iteration once it holds the lock: a query between

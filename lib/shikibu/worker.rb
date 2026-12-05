@@ -24,6 +24,10 @@ module Shikibu
       @threads = []
       @is_leader = false
       @leader_tasks = []
+      # Instances whose run aborted, locked under a hold identity until one
+      # poll interval has passed (see hold_back). Only the resumption loop
+      # uses it.
+      @holds = {}
 
       # Wake events for NOTIFY integration
       @resume_wake_event = Notify::WakeEvent.new
@@ -142,10 +146,13 @@ module Shikibu
       while @running
         begin
           if app.stopping?
+            # Another worker takes a held instance over at once.
+            release_holds(all: true)
             @resume_wake_event.wait(0.1)
             next
           end
 
+          release_holds
           ran_count = 0
 
           10.times do
@@ -162,14 +169,14 @@ module Shikibu
               next storage.release_lock(wf[:instance_id], lock_id) unless @running
 
               # Continue the claim's lock epoch (no second acquisition)
-              resume_workflow_safe(wf[:instance_id], lock_id: lock_id)
+              hold_back(wf[:instance_id]) unless resume_workflow_safe(wf[:instance_id], lock_id: lock_id)
               ran_count += 1
             end
           end
 
           if ran_count.zero?
             consecutive_empty += 1
-            backoff = calculate_backoff(consecutive_empty)
+            backoff = [calculate_backoff(consecutive_empty), seconds_until_a_hold_ends].min
 
             # Wait with wake event support (reset backoff on NOTIFY wake)
             consecutive_empty = 0 if @resume_wake_event.wait(backoff)
@@ -181,6 +188,55 @@ module Shikibu
           interruptible_sleep(5)
         end
       end
+    ensure
+      release_holds(all: true)
+    end
+
+    # An aborted run leaves its instance running and unlocked, so the next
+    # claim would run it again at once, and a cause that persists (a failing
+    # storage call, say) would rerun it back to back. Lock the instance under
+    # a new identity until one poll interval has passed; release_holds then
+    # lets it go. Not while stopping: another worker takes it over at once.
+    def hold_back(instance_id)
+      return if !@running || app.stopping?
+
+      instance = storage.get_instance(instance_id)
+      return unless instance && instance[:status] == Status::RUNNING && instance[:locked_by].nil?
+
+      interval = app.workflow_poll_interval
+      hold_id = new_lock_identity(worker_id)
+      # A short lease: should this process die during the hold, the lock
+      # expires soon after the interval, not after a run's whole lease.
+      return unless storage.try_acquire_lock(instance_id, hold_id, timeout: (interval + 5).ceil)
+
+      @holds[instance_id] = { lock_id: hold_id, ends_at: monotonic_now + interval }
+    rescue StandardError => e
+      log_error("hold_back(#{instance_id})", e)
+    end
+
+    # Release the holds whose interval has passed, or all of them.
+    def release_holds(all: false)
+      now = monotonic_now
+      @holds.delete_if do |instance_id, hold|
+        next false unless all || hold[:ends_at] <= now
+
+        begin
+          storage.release_lock(instance_id, hold[:lock_id])
+        rescue StandardError => e
+          log_error("release_hold(#{instance_id})", e)
+        end
+        true
+      end
+    end
+
+    def seconds_until_a_hold_ends
+      return Float::INFINITY if @holds.empty?
+
+      [@holds.values.map { |hold| hold[:ends_at] }.min - monotonic_now, 0].max
+    end
+
+    def monotonic_now
+      Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end
 
     # Deliver messages to waiting workflows
@@ -407,12 +463,15 @@ module Shikibu
       log_error('outbox_relay', e)
     end
 
+    # Resume one claimed instance. False when the run aborted (no outcome,
+    # the instance stays running) or the resume raised.
     def resume_workflow_safe(instance_id, lock_id: nil)
-      app.resume_workflow(instance_id, lock_id: lock_id)
+      !ReplayEngine.run_aborted?(instance_id) { app.resume_workflow(instance_id, lock_id: lock_id) }
     rescue LockNotAcquiredError
-      # Another worker got it, that's fine
+      true # Another worker got it, that's fine
     rescue StandardError => e
       log_error("resume_workflow(#{instance_id})", e)
+      false
     ensure
       # A claimed lock is normally released by the run itself; release it
       # here if the run never started (e.g. workflow not registered).
